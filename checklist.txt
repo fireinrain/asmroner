@@ -141,7 +141,7 @@ API 参考：https://github.com/slqy123/ASMRManager（对照 asmrone-sdk 0.1.0 �
 [ ] 性能：首屏 < 1s（缓存命中）、列表滚动 60fps 无闪烁、内存稳定（离线环境未实测）
 [x] 优雅退出：恢复终端、停止音频、落盘状态、无 goroutine 泄漏
 
-[阶段 7] 发布与运维（v0.1.0）
+[阶段 7] 发布与运维（v0.1.1）
 --------------------------------
 [x] 0.0 全局请求代理：支持 http / https / socks5（含 socks5h），覆盖 API、封面、音频流与 :update 下载
 [x] 0.01 数据缓存上限：支持 512MB / 1GB / 2GB / 0（不限制）等写法，超出按 LRU 淘汰（保护正在播放文件与 24h 内 .part）
@@ -151,5 +151,5 @@ API 参考：https://github.com/slqy123/ASMRManager（对照 asmrone-sdk 0.1.0 �
 [x] 3. 主流平台安装命令：scripts/install.sh（macOS/Linux）与 scripts/install.ps1（Windows）
 [x] 4. 更新/卸载/版本功能内置到播放器命令面板（不再提供 CLI 子命令）：:version 查看版本；:update check|force 校验 SHA256 后替换二进制；:uninstall 输入 yes 仅删二进制，yes --all 连同 ~/.asmroner 全删
 [x] 5. README 完善：安装、更新与卸载、代理、缓存上限、配置与数据目录、常见问题
-[ ] 6. 提交最新代码、推送 main、打 v0.1.0 标签并发布 Release
+[x] 6. 提交最新代码、推送 main、打 v0.1.1 标签并发布 Release
 [x] 7. 上述要求全部写入本清单（本节）
