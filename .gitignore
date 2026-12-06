@@ -5,8 +5,8 @@ dist/
 .DS_Store
 .idea/
 .vscode/
-asmroner
-asmroner.exe
+/asmroner
+/asmroner.exe
 *.db
 *.log
 .asmroner/
