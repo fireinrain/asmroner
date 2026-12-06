@@ -1,4 +1,4 @@
-package main
+package selfupdate
 
 import (
 	"archive/tar"
@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func TestCompareVersions(t *testing.T) {
+func TestCompare(t *testing.T) {
 	cases := []struct {
 		a, b string
 		want int
@@ -21,8 +21,8 @@ func TestCompareVersions(t *testing.T) {
 		{"2", "1.9.9", 1},
 	}
 	for _, c := range cases {
-		if got := compareVersions(c.a, c.b); got != c.want {
-			t.Fatalf("compareVersions(%q, %q) = %d，期望 %d", c.a, c.b, got, c.want)
+		if got := Compare(c.a, c.b); got != c.want {
+			t.Fatalf("Compare(%q, %q) = %d，期望 %d", c.a, c.b, got, c.want)
 		}
 	}
 }
@@ -36,8 +36,8 @@ func TestAssetName(t *testing.T) {
 		{"0.1.0", "windows", "amd64", "asmroner_0.1.0_windows_amd64.zip"},
 	}
 	for _, c := range cases {
-		if got := assetName(c.ver, c.goos, c.goarch); got != c.want {
-			t.Fatalf("assetName() = %q，期望 %q", got, c.want)
+		if got := AssetName(c.ver, c.goos, c.goarch); got != c.want {
+			t.Fatalf("AssetName() = %q，期望 %q", got, c.want)
 		}
 	}
 }
@@ -64,7 +64,7 @@ func TestExtractTarGz(t *testing.T) {
 		t.Fatalf("extractTarGz: %v", err)
 	}
 	if !bytes.Equal(got, content) {
-		t.Fatalf("解压内容不一致")
+		t.Fatal("解压内容不一致")
 	}
 }
 
@@ -87,6 +87,6 @@ func TestExtractZip(t *testing.T) {
 		t.Fatalf("extractZip: %v", err)
 	}
 	if !bytes.Equal(got, content) {
-		t.Fatalf("解压内容不一致")
+		t.Fatal("解压内容不一致")
 	}
 }

@@ -8,7 +8,7 @@
 - 半块字符渲染封面，按需加载，内存 LRU 缓存
 - 全局代理（http / https / socks5 / socks5h）、音频缓存上限（LRU 自动清理）
 - 所有配置、数据库、日志与缓存统一存放在 `~/.asmroner`
-- 自带 `version` / `update` / `uninstall` 子命令与跨平台安装脚本
+- 内置 `:version` / `:update` / `:uninstall` 命令，配合跨平台安装脚本
 
 ## 安装
 
@@ -57,20 +57,20 @@ make build          # 产物 bin/asmroner（CGO_ENABLED=0 静态二进制）
 go install github.com/fireinrain/asmroner/cmd/asmroner@latest
 ```
 
-## 更新与卸载
+## 更新、卸载与版本
+
+版本查看、升级与卸载都内置在播放器里，通过命令面板（`:` 进入）执行，不再提供独立的 CLI 子命令：
 
 | 命令 | 说明 |
 | --- | --- |
-| `asmroner version` | 查看当前版本（等价 `asmroner --version`） |
-| `asmroner update` | 检查并下载安装最新版本，自动校验 SHA256 后替换当前二进制 |
-| `asmroner update --check` | 只检查是否有新版本，不下载 |
-| `asmroner update --force` | 忽略版本比较，强制重新安装最新版本 |
-| `asmroner uninstall` | 卸载：删除二进制，保留 `~/.asmroner` 下的配置与数据 |
-| `asmroner uninstall --keep-data` | 同上，显式声明保留数据（默认行为） |
-| `asmroner uninstall --all` | 完整卸载：二进制与 `~/.asmroner` 配置、数据库、缓存一并删除 |
-| `asmroner help` | 输出命令与参数说明 |
+| `:version` | 显示当前版本、Go 运行时与平台信息 |
+| `:update check` | 只检查是否有新版本，不下载 |
+| `:update` | 检查并安装最新版本，自动校验 SHA256 后替换当前二进制，重启后生效 |
+| `:update force` | 忽略版本比较，强制重新安装最新版本 |
+| `:uninstall` | 删除二进制，保留 `~/.asmroner` 下的配置与数据（需输入 `yes` 确认） |
+| `:uninstall yes --all` | 完整卸载：二进制与 `~/.asmroner` 配置、数据库、缓存一并删除 |
 
-`update` 需要能访问 GitHub API 与 Release 下载地址，网络受限时可先设置 `proxy`（见下文）或使用镜像下载手动替换。`uninstall --all` 会二次确认，追加 `--yes` 可跳过交互（适合脚本）。
+`:update` 需要能访问 GitHub API 与 Release 下载地址，网络受限时可先设置 `proxy`（见下文）或手动下载替换。`:uninstall` 会要求输入 `yes` 确认，默认仅删除二进制，配置与数据保留；`yes --all` 才会连同数据目录一起删除。
 
 ### 命令行参数
 
@@ -81,7 +81,6 @@ go install github.com/fireinrain/asmroner/cmd/asmroner@latest
 | `--no-cover` | 关闭封面渲染 |
 | `--cache-dir <目录>` | 覆盖音频缓存目录 |
 | `--no-tui` | 不进入 TUI，输出配置、登录状态与连通性探测结果 |
-| `--version` | 输出版本号 |
 
 ## 界面与键位
 
@@ -178,6 +177,9 @@ go install github.com/fireinrain/asmroner/cmd/asmroner@latest
 | `sleep` | `:sleep 30` | 睡眠定时（分钟，最后 10 秒淡出；`:sleep off` 取消） |
 | `login` / `logout` | `:logout` | 登录 / 退出登录 |
 | `stats` | `:stats` | 本地收听统计 |
+| `version` | `:version` | 查看版本、运行时与平台 |
+| `update` | `:update check` | 检查更新；`:update` 安装，`:update force` 强制重装 |
+| `uninstall` | `:uninstall` | 输入 `yes` 删除二进制；`yes --all` 连同数据目录 |
 
 ## 搜索语法
 
@@ -220,7 +222,7 @@ download_dir = ""
 
 ### 全局代理
 
-`proxy` 支持 `http`、`https`、`socks5`、`socks5h` 四种协议，覆盖 API 请求、封面、音频流与 `update` 下载：
+`proxy` 支持 `http`、`https`、`socks5`、`socks5h` 四种协议，覆盖 API 请求、封面、音频流与 `:update` 下载：
 
 ```toml
 proxy = "http://127.0.0.1:7890"
@@ -259,7 +261,7 @@ proxy = "http://127.0.0.1:7890"
 确认镜像可访问且账号密码正确；登录后 token 保存在配置文件中，`401` 会自动登出并提示，按 `5` 重新登录。
 
 **如何清理磁盘占用？**
-`:cache clear` 清空音频缓存；`:cache` 查看当前占用，`cache_max_size` 控制自动清理上限。`asmroner uninstall --all` 可连同配置、数据库、缓存一次性删除。
+`:cache clear` 清空音频缓存；`:cache` 查看当前占用，`cache_max_size` 控制自动清理上限。`:uninstall yes --all` 可连同配置、数据库、缓存一次性删除。
 
 **终端太窄显示不全？**
 宽度小于 100 列时自动隐藏右侧详情面板，小于 70 列使用紧凑播放条；仍建议 ≥ 80×24。

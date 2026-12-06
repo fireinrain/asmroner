@@ -136,20 +136,20 @@ API 参考：https://github.com/slqy123/ASMRManager（对照 asmrone-sdk 0.1.0 �
 --------------------------------
 [x] go vet ./... 无告警
 [x] go test ./... 覆盖 api 编码/解析、store、player 队列、搜索语法
-[x] 冒烟测试：--help、--version、--no-tui（输出当前状态）、离线启动提示
+[x] 冒烟测试：--help、--no-tui（输出当前状态）、离线启动提示；:version/:update check 在命令面板内验证
 [x] README 使用说明（键位表、配置示例、常见问题）
 [ ] 性能：首屏 < 1s（缓存命中）、列表滚动 60fps 无闪烁、内存稳定（离线环境未实测）
 [x] 优雅退出：恢复终端、停止音频、落盘状态、无 goroutine 泄漏
 
 [阶段 7] 发布与运维（v0.1.0）
 --------------------------------
-[ ] 0.0 全局请求代理：支持 http / https / socks5（含 socks5h），覆盖 API、封面、音频流与 update 下载
-[ ] 0.01 数据缓存上限：支持 512MB / 1GB / 2GB / 0（不限制）等写法，超出按 LRU 淘汰（保护正在播放文件与 24h 内 .part）
-[ ] 0. 仓库地址设为 https://github.com/fireinrain/asmroner.git，module 路径同步为 github.com/fireinrain/asmroner，完成初次提交
-[ ] 1. 配置与 db 默认放在 ~/.asmroner（config.toml / asmroner.db / asmroner.log / cache），ASMRONER_HOME 可覆盖
-[ ] 2. GitHub Actions：tag 触发跨平台构建（linux/darwin/windows × amd64/arm64），上传 Release 归档与 checksums.txt
-[ ] 3. 主流平台安装命令：scripts/install.sh（macOS/Linux）与 scripts/install.ps1（Windows）
-[ ] 4. 子命令：version 查看版本；update（--check / --force）校验 SHA256 后替换二进制；uninstall 默认仅删二进制，--all 连同 ~/.asmroner 全删，--yes 跳过确认
-[ ] 5. README 完善：安装、更新与卸载、代理、缓存上限、配置与数据目录、常见问题
+[x] 0.0 全局请求代理：支持 http / https / socks5（含 socks5h），覆盖 API、封面、音频流与 :update 下载
+[x] 0.01 数据缓存上限：支持 512MB / 1GB / 2GB / 0（不限制）等写法，超出按 LRU 淘汰（保护正在播放文件与 24h 内 .part）
+[x] 0. 仓库地址设为 https://github.com/fireinrain/asmroner.git，module 路径同步为 github.com/fireinrain/asmroner，完成初次提交
+[x] 1. 配置与 db 默认放在 ~/.asmroner（config.toml / asmroner.db / asmroner.log / cache），ASMRONER_HOME 可覆盖
+[x] 2. GitHub Actions：tag 触发跨平台构建（linux/darwin/windows × amd64/arm64），上传 Release 归档与 checksums.txt
+[x] 3. 主流平台安装命令：scripts/install.sh（macOS/Linux）与 scripts/install.ps1（Windows）
+[x] 4. 更新/卸载/版本功能内置到播放器命令面板（不再提供 CLI 子命令）：:version 查看版本；:update check|force 校验 SHA256 后替换二进制；:uninstall 输入 yes 仅删二进制，yes --all 连同 ~/.asmroner 全删
+[x] 5. README 完善：安装、更新与卸载、代理、缓存上限、配置与数据目录、常见问题
 [ ] 6. 提交最新代码、推送 main、打 v0.1.0 标签并发布 Release
-[ ] 7. 上述要求全部写入本清单（本节）
+[x] 7. 上述要求全部写入本清单（本节）

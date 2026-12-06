@@ -13,6 +13,7 @@ import (
 	"github.com/fireinrain/asmroner/internal/api"
 	"github.com/fireinrain/asmroner/internal/config"
 	"github.com/fireinrain/asmroner/internal/player"
+	"github.com/fireinrain/asmroner/internal/selfupdate"
 )
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -105,6 +106,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.setStatus(msg.message)
 		return m, m.refreshCurrent()
+	case selfUpdateMsg:
+		return m, m.handleSelfUpdate(msg)
 	case playerEventMsg:
 		cmd := waitPlayerEvent(m.player.Events())
 		if msg.ev.Kind == player.EventEnded {
@@ -968,6 +971,34 @@ func (m *Model) applyPrompt(action, value string) tea.Cmd {
 		}
 		m.loading = true
 		return m.deleteReviewCmd(work.ID)
+	case "uninstall":
+		tokens := strings.Fields(strings.ToLower(value))
+		if len(tokens) == 0 || tokens[0] != "yes" {
+			m.setToast("已取消卸载")
+			return nil
+		}
+		purge := false
+		for _, token := range tokens[1:] {
+			if token == "all" || token == "--all" || token == "purge" {
+				purge = true
+			}
+		}
+		exe, err := selfupdate.RemoveBinary()
+		if err != nil {
+			m.setToast(describeErr(err))
+			return nil
+		}
+		if purge {
+			if err := selfupdate.PurgeData(); err != nil {
+				m.setToast("二进制已删除，但" + describeErr(err))
+				return nil
+			}
+			m.setStatus("已卸载：" + exe + "，数据目录已删除")
+		} else {
+			m.setStatus("已删除二进制 " + exe + "，配置与数据保留（:uninstall 输入 yes --all 可一并删除）")
+		}
+		m.saveCurrentHistory()
+		return nil
 	case "goto":
 		id, err := api.ParseWorkID(value)
 		if err != nil {
@@ -1012,6 +1043,27 @@ func (m *Model) runCommand(line string) tea.Cmd {
 		return tea.Quit
 	case "help":
 		m.helpOpen = true
+	case "version", "ver", "about":
+		m.setStatus(m.versionLine())
+	case "update", "upgrade":
+		checkOnly := false
+		force := false
+		for _, token := range strings.Fields(rest) {
+			switch strings.ToLower(token) {
+			case "check", "--check", "-c":
+				checkOnly = true
+			case "force", "--force", "-f":
+				force = true
+			default:
+				m.setToast("用法：update [check|force]")
+				return nil
+			}
+		}
+		m.setStatus("正在检查更新…")
+		return selfUpdateCmd(m.cfg.Proxy, checkOnly, force)
+	case "uninstall", "remove":
+		m.openPrompt("uninstall", "输入 yes 确认卸载，或 yes --all 连同数据目录删除")
+		return textinput.Blink
 	case "sort":
 		for i, option := range api.SortOptions() {
 			if strings.EqualFold(string(option.Order), rest) || option.Label == rest {

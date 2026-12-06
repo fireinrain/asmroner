@@ -17,11 +17,10 @@ import (
 	"github.com/fireinrain/asmroner/internal/config"
 	"github.com/fireinrain/asmroner/internal/logx"
 	"github.com/fireinrain/asmroner/internal/player"
+	"github.com/fireinrain/asmroner/internal/selfupdate"
 	"github.com/fireinrain/asmroner/internal/store"
 	"github.com/fireinrain/asmroner/internal/ui"
 )
-
-var version = "0.1.0"
 
 func main() {
 	if err := run(); err != nil {
@@ -31,41 +30,24 @@ func main() {
 }
 
 func run() error {
-	if len(os.Args) > 1 {
-		switch os.Args[1] {
-		case "version", "ver":
-			printVersion()
-			return nil
-		case "help", "-h", "--help":
-			printUsage()
-			return nil
-		case "update", "upgrade":
-			return runUpdate(os.Args[2:])
-		case "uninstall":
-			return runUninstall(os.Args[2:])
-		}
-	}
-
 	var (
 		flagMirror  string
 		flagTheme   string
 		flagNoCover bool
-		flagVersion bool
 		flagCache   string
 		flagNoTUI   bool
 	)
 	flag.StringVar(&flagMirror, "mirror", "", "镜像站点："+strings.Join(config.MirrorNames(), " / ")+" 或完整 API 地址")
 	flag.StringVar(&flagTheme, "theme", "", "界面主题：dark / light")
 	flag.BoolVar(&flagNoCover, "no-cover", false, "关闭封面显示")
-	flag.BoolVar(&flagVersion, "version", false, "显示版本号")
 	flag.StringVar(&flagCache, "cache-dir", "", "音频缓存目录")
 	flag.BoolVar(&flagNoTUI, "no-tui", false, "不启动 TUI，仅输出配置与运行状态")
-	flag.Parse()
-
-	if flagVersion {
-		printVersion()
-		return nil
+	flag.Usage = func() {
+		fmt.Fprintln(os.Stderr, "用法: asmroner [选项]")
+		fmt.Fprintln(os.Stderr, "启动后使用 :help 查看版本、更新与卸载等内置命令。")
+		flag.PrintDefaults()
 	}
+	flag.Parse()
 
 	if err := config.EnsureDirs(); err != nil {
 		return fmt.Errorf("准备目录: %w", err)
@@ -86,7 +68,7 @@ func run() error {
 	} else {
 		defer func() { _ = closer.Close() }()
 	}
-	logger.Info("starting", "version", version, "mirror", cfg.BaseURL())
+	logger.Info("starting", "version", selfupdate.Version, "mirror", cfg.BaseURL())
 
 	if flagMirror != "" {
 		if _, ok := config.MirrorBase(flagMirror); ok {
@@ -173,7 +155,7 @@ func proxyLabel(proxy string) string {
 func printStatus(cfg config.Config, client *api.Client, p *player.Player, cacheDir string, logger interface {
 	Warn(msg string, args ...any)
 }) {
-	fmt.Println("asmroner", version)
+	fmt.Println("asmroner", selfupdate.Version)
 	fmt.Println("镜像站点:", cfg.MirrorLabel())
 	fmt.Println("API 地址:", cfg.BaseURL())
 	fmt.Println("数据目录:", config.HomeDir())

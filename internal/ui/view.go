@@ -11,6 +11,7 @@ import (
 	"github.com/fireinrain/asmroner/internal/api"
 	"github.com/fireinrain/asmroner/internal/config"
 	"github.com/fireinrain/asmroner/internal/player"
+	"github.com/fireinrain/asmroner/internal/selfupdate"
 )
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -539,6 +540,7 @@ func (m *Model) settingsView(height int) string {
 		{"数据目录", config.HomeDir()},
 		{"配置文件", configPath()},
 		{"数据库", dbPath()},
+		{"版本", "v" + selfupdate.Version},
 	}
 	lines := make([]string, 0, len(items)+8)
 	for _, item := range items {
@@ -549,6 +551,7 @@ func (m *Model) settingsView(height int) string {
 	}
 	lines = append(lines, "")
 	lines = append(lines, m.styles.Muted.Render(" : 命令面板（vol/speed/sort/theme/mirror/proxy/cache 1GB/cache clear）"))
+	lines = append(lines, m.styles.Muted.Render(" :version 版本 · :update check 检查更新 · :update 升级 · :uninstall 卸载"))
 	lines = append(lines, m.styles.Muted.Render(" 5 账户 · / 搜索 · ? 帮助"))
 	return m.panel("设置", strings.Join(lines, "\n"), m.width, height, true)
 }
@@ -609,9 +612,10 @@ func (m *Model) helpPanel(width, height int) string {
 		{"命令", "sort rating | goto RJ012345 | vol 60 | speed 1.5 | filter 关键词 | theme dark | cache 1GB | cache clear"},
 		{"命令2", "tag 12 | circle 社团ID | va 声优ID | popular | neighbors RJ012345 | vote 标签ID up|down | sleep 30"},
 		{"命令3", "mirror asmr-one | proxy http://127.0.0.1:7890 | proxy off | stats | login | logout"},
+		{"命令4", "version | update check | update | uninstall（需 yes 确认，yes --all 一并删除数据）"},
 		{"播放列表", "enter 打开  c 新建  e 重命名  d 删除  L 点赞  R 刷新  x 移出作品"},
 		{"说明", "搜索支持 $tag:xxx$ $va:xxx$ $circle:xxx$ $rate:4-5$ $price:0-1000$ 等命名空间语法"},
-		{"关于", "asmroner · asmr.one 命令行浏览播放器 · esc/? 关闭帮助"},
+		{"关于", "asmroner v" + selfupdate.Version + " · asmr.one 命令行浏览播放器 · esc/? 关闭帮助"},
 	}
 	lines := make([]string, 0, len(sections)+4)
 	for _, section := range sections {
