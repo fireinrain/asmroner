@@ -31,6 +31,16 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: 安装 Linux 音频依赖
+        if: matrix.goos == 'linux'
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev
+          if [ "${{ matrix.goarch }}" = "arm64" ]; then
+            sudo apt-get install -y gcc-aarch64-linux-gnu
+          fi
+
       - name: 解析版本号
         run: |
           set -eu
@@ -44,11 +54,19 @@ jobs:
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
-          CGO_ENABLED: "0"
         run: |
           set -eu
           mkdir -p dist
-          go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
+          cgo=0
+          cc=""
+          if [ "${{ matrix.goos }}" = "linux" ]; then
+            cgo=1
+            if [ "${{ matrix.goarch }}" = "arm64" ]; then
+              cc="aarch64-linux-gnu-gcc"
+            fi
+          fi
+          CGO_ENABLED=$cgo CC=$cc go build -trimpath \
+            -ldflags "-s -w -X main.version=${VERSION}" \
             -o "dist/asmroner${{ matrix.ext }}" ./cmd/asmroner
 
       - name: 打包

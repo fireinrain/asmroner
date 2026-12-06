@@ -25,6 +25,17 @@ curl -fsSL https://raw.githubusercontent.com/fireinrain/asmroner/main/scripts/in
 | `ASMRONER_VERSION` | 指定版本（如 `0.1.0`），默认取最新 Release |
 | `ASMRONER_INSTALL_DIR` | 指定安装目录，默认 `/usr/local/bin` 或 `~/.local/bin` |
 
+Linux 播放依赖 ALSA 运行库（发布包以 CGO 链接 `libasound`）：
+
+```bash
+# Debian / Ubuntu
+sudo apt install libasound2
+# Fedora / RHEL
+sudo dnf install alsa-lib
+# Arch
+sudo pacman -S alsa-lib
+```
+
 ### Windows
 
 ```powershell

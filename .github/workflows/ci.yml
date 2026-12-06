@@ -19,6 +19,12 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: 安装 Linux 音频依赖
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev
+
       - name: 格式检查
         run: |
           set -eu
@@ -31,10 +37,9 @@ jobs:
         run: go test -race -count=1 ./...
 
       - name: 交叉编译校验
-        env:
-          CGO_ENABLED: "0"
         run: |
           set -eu
-          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
-            GOOS="${target%/*}" GOARCH="${target#*/}" go build -o /dev/null ./cmd/asmroner
+          CGO_ENABLED=1 go build -o /dev/null ./cmd/asmroner
+          for target in darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" go build -o /dev/null ./cmd/asmroner
           done
