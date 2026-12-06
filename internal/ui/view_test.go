@@ -1,0 +1,168 @@
+package ui
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/fireinrain/asmroner/internal/api"
+	"github.com/fireinrain/asmroner/internal/config"
+	"github.com/fireinrain/asmroner/internal/player"
+	"github.com/fireinrain/asmroner/internal/store"
+)
+
+func newTestModel(t *testing.T) *Model {
+	t.Helper()
+	cfg := config.Default()
+	client, err := api.NewClient(api.Options{BaseURL: "https://api.asmr-200.com/api"})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "ui.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
+	p := player.New(client, filepath.Join(t.TempDir(), "cache"))
+	return New(cfg, client, st, p)
+}
+
+func sampleWorks() []api.Work {
+	return []api.Work{
+		{
+			ID:          123456,
+			Title:       "治愈系耳语合集",
+			Circle:      &api.Circle{ID: "c", Name: "静音工作室"},
+			Vas:         []api.Va{{ID: "v", Name: "小铃"}},
+			Tags:        []api.Tag{{ID: 1, Name: "舔耳"}, {ID: 2, Name: "ASMR"}},
+			Release:     "2024-05-01",
+			DLCount:     23456,
+			RateAverage: 4.7,
+			Duration:    7200,
+		},
+		{
+			ID:          300123456,
+			Title:       "VJ 测试作品",
+			Circle:      &api.Circle{ID: "c2", Name: "测试社"},
+			RateAverage: 4.1,
+			AgeCategory: "adult",
+			Duration:    1800,
+		},
+	}
+}
+
+func TestViewRenderBrowse(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m.Update(worksLoadedMsg{
+		seq:        m.seq,
+		source:     sourceBrowse,
+		works:      sampleWorks(),
+		pagination: api.Pagination{CurrentPage: 1, PageSize: 24, TotalCount: 48},
+	})
+	view := m.View()
+	if view == "" {
+		t.Fatal("view should not be empty")
+	}
+	lines := strings.Split(view, "\n")
+	if len(lines) != 36 {
+		t.Fatalf("view height = %d, want 36", len(lines))
+	}
+	if !strings.Contains(view, "治愈系耳语合集") {
+		t.Fatal("view should contain work title")
+	}
+}
+
+func TestViewRenderDetail(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m.Update(detailLoadedMsg{
+		seq:  m.seq,
+		work: sampleWorks()[0],
+		tracks: []api.TrackFile{
+			{Path: "01.mp3", Title: "第一轨", Kind: api.NodeAudio, URL: "http://example/01.mp3", Duration: 300},
+			{Path: "folder/02.mp3", Title: "第二轨", Kind: api.NodeAudio, URL: "http://example/02.mp3", Duration: 600},
+		},
+	})
+	if m.mode != modeDetail {
+		t.Fatalf("mode = %d, want detail", m.mode)
+	}
+	view := m.View()
+	lines := strings.Split(view, "\n")
+	if len(lines) != 40 {
+		t.Fatalf("detail view height = %d, want 40", len(lines))
+	}
+	if !strings.Contains(view, "第一轨") {
+		t.Fatal("detail view should list tracks")
+	}
+}
+
+func TestViewNarrowTerminal(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 60, Height: 20})
+	m.Update(worksLoadedMsg{seq: m.seq, source: sourceBrowse, works: sampleWorks()})
+	view := m.View()
+	if len(strings.Split(view, "\n")) != 20 {
+		t.Fatalf("narrow view height mismatch")
+	}
+}
+
+func TestHelpPanelToggle(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("?")})
+	if !m.helpOpen {
+		t.Fatal("help should open")
+	}
+	if !strings.Contains(m.View(), "帮助") {
+		t.Fatal("help panel should render")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.helpOpen {
+		t.Fatal("help should close on esc")
+	}
+}
+
+func TestCommandPaletteSort(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	cmd := m.runCommand("sort rating")
+	if m.sortIdx != sortIndex(api.SortRating) {
+		t.Fatalf("sort idx = %d", m.sortIdx)
+	}
+	if cmd == nil {
+		t.Fatal("sort command should trigger reload")
+	}
+	m.runCommand("vol 50")
+	if m.player.Volume() < 0.49 || m.player.Volume() > 0.51 {
+		t.Fatalf("volume = %v", m.player.Volume())
+	}
+}
+
+func TestTruncateAndWrap(t *testing.T) {
+	if got := truncate("abcdef", 4); got != "abc…" {
+		t.Fatalf("truncate = %q", got)
+	}
+	if got := truncate("abc", 10); got != "abc" {
+		t.Fatalf("truncate short = %q", got)
+	}
+	lines := wrapText("一二三四五六七八九十", 4)
+	if len(lines) < 3 {
+		t.Fatalf("wrap lines = %d", len(lines))
+	}
+}
+
+func TestProgressBarWidth(t *testing.T) {
+	m := newTestModel(t)
+	bar := m.progressBar(20)
+	if bar == "" {
+		t.Fatal("progress bar should render")
+	}
+}

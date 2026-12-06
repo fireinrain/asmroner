@@ -1,0 +1,155 @@
+asmroner — 命令行 asmr.one 浏览播放器实现清单
+============================================
+技术栈：Go 1.27 / Bubbletea v1.3.10 / Bubbles v0.21.0 / Lipgloss v1.1.0 / beep v2.1.1 / modernc.org/sqlite
+API 参考：https://github.com/slqy123/ASMRManager（对照 asmrone-sdk 0.1.0 的端点定义）
+验收基线：go build ./... && go vet ./... && go test ./... 全绿；无网络时应用可启动并给出可读错误。
+
+[阶段 0] 项目骨架与工程规范
+--------------------------------
+[x] go.mod 初始化（module github.com/fireinrain/asmroner，go 1.27.1）
+[x] 目录分层：cmd/asmroner、internal/api、internal/store、internal/player、internal/ui、internal/config、internal/logx
+[x] 统一错误处理：api.Error{Status,Message}，网络错误可重试判定
+[x] 日志落盘：~/.asmroner/asmroner.log（JSON，TUI 运行时禁止 stdout 输出）
+[x] 配置文件：~/.asmroner/config.toml（mirror、apiBase、token、音量、倍速、主题、代理、缓存上限、UA）
+[x] 凭据与 token 权限 0600；密码不入日志
+[x] Makefile：build / run / test / vet / fmt / tidy / clean
+
+[阶段 1] API 客户端（internal/api）
+--------------------------------
+端点（全部按 asmr.one 实际接口实现）：
+[x] GET  /api/health                                  连通性探测（纯文本 OK）
+[x] POST /api/auth/me                                 登录（name/password → token + user）
+[x] GET  /api/auth/me                                 当前用户（需 Bearer）
+[x] GET  /api/auth/reg                                注册开关
+[x] POST /api/auth/reg                                注册
+[x] GET  /api/works                                   order/sort/page/pageSize/subtitle/seed
+[x] POST /api/works                                   localSubtitledWorks/withPlaylistStatus
+[x] GET  /api/workInfo/{id}                            公开元数据（无需 token）
+[x] GET  /api/work/{id}                               含 userRating / progress（需 token）
+[x] GET  /api/tracks/{id}?v=2                         音轨树（mediaStreamUrl / mediaDownloadUrl / subtitle）
+[x] GET  /api/cover/{id}.jpg?type=main|sam|240x240    封面字节
+[x] GET  /api/media/stream/{hash}?token=...           音频流（支持 Range）
+[x] GET  /api/media/download/{hash}?token=...         音频下载（支持 Range 续传）
+[x] GET  /api/search/{keyword}                        关键词搜索（includeTranslationWorks=true）
+[x] POST /api/search/                                 长关键词/本地字幕场景
+[x] GET  /api/review                                  我的评分列表（filter=marked/listening/listened/replay/postponed）
+[x] PUT  /api/review?starOnly=false                    评分/短评/收听状态（三字段可独立更新）
+[x] DELETE /api/review?work_id=                       删除评分
+[x] GET  /api/playlist/get-playlists                   filterBy=all|owned|liked
+[x] GET  /api/playlist/get-playlist-metadata?id=
+[x] GET  /api/playlist/get-playlist-works?id=&page=&pageSize=
+[x] POST /api/playlist/get-playlist-works-by-keyword
+[x] POST /api/playlist/create-playlist                name/description/privacy/locale/works
+[x] POST /api/playlist/edit-playlist-metadata
+[x] POST /api/playlist/delete-playlist
+[x] POST /api/playlist/add-works-to-playlist
+[x] POST /api/playlist/remove-works-from-playlist
+[x] POST /api/playlist/like-playlist / remove-like-playlist
+[x] GET  /api/playlist/get-liked-status?id=
+[x] GET  /api/playlist/get-default-mark-target-playlist
+[x] GET  /api/playlist/get-work-exist-status-in-my-playlists?workID=&version=2
+[x] GET  /api/tags/ /api/tags/{id} /api/tags/{id}/works
+[x] GET  /api/circles/ /api/circles/{id} /api/circles/{id}/works
+[x] GET  /api/vas/ /api/vas/{id}/works
+[x] POST /api/vote/vote-work-tag                       status=1 赞 / 2 踩
+[x] POST /api/vote/attach-tags-to-work
+[x] POST /api/recommender/recommend-for-user
+[x] POST /api/recommender/popular
+[x] POST /api/recommender/item-neighbors
+[x] POST /api/recommender/feedback（start-listen / listen-5mins / 15mins / 30mins）
+
+客户端能力：
+[x] 镜像切换：asmr-200.com（默认）/asmr.one/asmr-100.com/asmr-300.com，可自定义 baseURL
+[x] 并发连接复用、连接超时 10s、读超时 30s、指数退避重试（最多 3 次）
+[x] 429 / 5xx / 网络错误重试；4xx 直接返回错误
+[x] User-Agent 可配置；支持 HTTP/SOCKS5 代理
+[x] 查询参数构造器：保留顺序、数组重复键、RFC3986 百分号编码
+[x] 作品 ID 解析：RJ/VJ/BJ 前缀、纯数字、URL 内嵌 ID
+[x] 高级搜索语法：$tag:value$、$-tag:value$、$va:、$circle:、$rate:、$price:、$sell:、$age:、$duration:、$lang:、引号短语、-排除
+[x] 音轨树扁平化：文件夹递归、路径 sanitize、只保留可播放 audio 叶子
+[x] 下载 URL 优先级：mediaDownloadUrl > mediaStreamUrl > hash+token 拼接
+
+[阶段 2] 本地持久化（internal/store，SQLite）
+--------------------------------
+[x] schema 版本管理 + 迁移（PRAGMA user_version）
+[x] works 表：id、title、circle、vas JSON、tags JSON、release、dl_count、price、rating、rate_count、duration、age_category、has_subtitle、cover_url、updated_at
+[x] reviews 表：work_id、rating、review_text、progress、updated_at
+[x] playlists 表：本地播放列表（id、name、description、created_at）
+[x] playlist_items 表：playlist_id、work_id、position
+[x] history 表：work_id、track_path、track_index、position_ms、duration_ms、updated_at（断点续播）
+[x] listen_stats 表：work_id、累计收听秒数、播放次数、最近播放时间
+[x] searches 表：关键词、命中数、最近使用时间（搜索历史）
+[x] settings 表：键值对（音量、倍速、排序、主题、当前页）
+[x] 索引：works(title)、works(circle)、history(work_id)、playlist_items(playlist_id)
+[x] 事务封装；批量 upsert；WAL 模式；busy_timeout
+[x] 单元测试：迁移幂等、断点读写、播放列表增删
+
+[阶段 3] 播放引擎（internal/player，beep v2）
+--------------------------------
+[x] 解码器：mp3 / flac / wav / ogg-vorbis（按 URL 后缀与 Content-Type 双判定）
+[x] 输出：speaker.Init，采样率 44.1k/48k 自动适配，重采样
+[x] 音量：线性 0..1 → volume 控制，静音切换（记住上次音量）
+[x] 倍速：0.5×～2.0×，beep resample 变速不变调
+[x] 精确 seek：按采样率换算，seek 后位置秒级准确
+[x] 播放队列：Next/Prev/Remove/MoveTo/Shuffle/Repeat(none/one/all)
+[x] 事件回调：TrackStarted / TrackEnded / ProgressTick(200ms) / Err
+[x] 网络流：先 Range 探测，失败降级整段下载；断流重连一次
+[x] 睡眠定时：任意分钟数（:sleep N），最后 10 秒淡出
+[x] 空闲自动停止输出（避免占用音频设备）
+[x] 单元测试：队列操作、时间格式化、倍速/位置换算
+
+[阶段 4] TUI 框架（internal/ui）
+--------------------------------
+[x] 应用状态机：Browse / Search / Detail / Player / Playlist / Review / Settings / Help / Login 模式
+[x] 布局：顶部标签栏 + 主内容区 + 右侧详情面板 + 底部播放条 + 状态/提示行
+[x] 响应式：宽度 < 100 隐藏右侧面板；< 70 使用紧凑播放条
+[x] 键位：j/k/↑↓ 移动，gg/G，/ 搜索，Enter 打开，Tab 切换焦点，1-9 跳标签页
+[x] 键位：space 播放/暂停，n/p 上下曲，←/→ ±5s，[ / ] ±30s，+/- 音量，< / > 倍速
+[x] 键位：f 评分，l 收听状态，a 加入播放列表，s 排序，F 过滤，r 刷新，? 帮助，q 退出
+[x] 全局命令面板 `:`（:sort rating、:filter tag=…、:goto RJ012345、:vol 60、:speed 1.2）
+[x] 列表虚拟化：仅渲染可视窗口 ± 缓冲，支持上千条
+[x] 异步加载：分页游标、加载指示、错误 toast、取消过期请求（seq 编号）
+[x] 视觉：Lipgloss 主题（暗色/亮色/单色降级），聚焦边框、选中行反色、评分星级、年龄分级徽标
+[x] 封面：Kitty/Sixel/iTerm2 探测 + 半块字符降级，缓存到内存 LRU
+[x] 详情面板：封面、标题、社团、声优、标签、评分分布、时长、销量、价格、发售日、简介、音轨列表
+[x] 播放条：进度条、时间、曲名、音量、倍速、循环/随机图标（键盘 seek；未接入鼠标拖动）
+[x] 提示：toast 3 秒自动消失；错误红色；成功绿色
+[x] 无鼠标也可全键盘操作；鼠标滚轮可选支持（键盘全覆盖，未接入鼠标事件）
+
+[阶段 5] 功能闭环
+--------------------------------
+[x] 浏览：最新/热门/推荐/销量/评分/随机排序 + 分页 + 年龄分级过滤
+[x] 搜索：关键词 + 标签/声优/社团/评分/销量/价格/时长/语言/字幕过滤器 + 搜索历史
+[x] 详情：加载 workInfo（匿名）与 work（登录后含个人评分/进度）
+[x] 播放：从音轨树构建队列，支持整部作品播放、单曲循环、跨作品续播
+[x] 断点续播：退出/切换作品时保存位置，重新进入提示“从 xx:xx 继续”
+[x] 评分：1-5 星 + 短评 + 收听状态（marked/listening/listened/replay/postponed）
+[x] 收藏：加入/移出本地与远端播放列表
+[x] 播放列表：列表浏览、创建、重命名、删除、增删作品、点赞
+[x] 标签：查看标签作品、给作品标签投票（赞/踩）
+[x] 社团/声优：点击跳转到其作品列表
+[x] 推荐：popular 与 item-neighbors 面板
+[x] 登录：用户名/密码登录，token 持久化；401 自动登出并提示
+[x] 设置：镜像、代理、音量、倍速、主题、缓存清理
+
+[阶段 6] 质量与交付
+--------------------------------
+[x] go vet ./... 无告警
+[x] go test ./... 覆盖 api 编码/解析、store、player 队列、搜索语法
+[x] 冒烟测试：--help、--version、--no-tui（输出当前状态）、离线启动提示
+[x] README 使用说明（键位表、配置示例、常见问题）
+[ ] 性能：首屏 < 1s（缓存命中）、列表滚动 60fps 无闪烁、内存稳定（离线环境未实测）
+[x] 优雅退出：恢复终端、停止音频、落盘状态、无 goroutine 泄漏
+
+[阶段 7] 发布与运维（v0.1.0）
+--------------------------------
+[ ] 0.0 全局请求代理：支持 http / https / socks5（含 socks5h），覆盖 API、封面、音频流与 update 下载
+[ ] 0.01 数据缓存上限：支持 512MB / 1GB / 2GB / 0（不限制）等写法，超出按 LRU 淘汰（保护正在播放文件与 24h 内 .part）
+[ ] 0. 仓库地址设为 https://github.com/fireinrain/asmroner.git，module 路径同步为 github.com/fireinrain/asmroner，完成初次提交
+[ ] 1. 配置与 db 默认放在 ~/.asmroner（config.toml / asmroner.db / asmroner.log / cache），ASMRONER_HOME 可覆盖
+[ ] 2. GitHub Actions：tag 触发跨平台构建（linux/darwin/windows × amd64/arm64），上传 Release 归档与 checksums.txt
+[ ] 3. 主流平台安装命令：scripts/install.sh（macOS/Linux）与 scripts/install.ps1（Windows）
+[ ] 4. 子命令：version 查看版本；update（--check / --force）校验 SHA256 后替换二进制；uninstall 默认仅删二进制，--all 连同 ~/.asmroner 全删，--yes 跳过确认
+[ ] 5. README 完善：安装、更新与卸载、代理、缓存上限、配置与数据目录、常见问题
+[ ] 6. 提交最新代码、推送 main、打 v0.1.0 标签并发布 Release
+[ ] 7. 上述要求全部写入本清单（本节）
