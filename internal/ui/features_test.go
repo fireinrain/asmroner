@@ -139,9 +139,151 @@ func TestPopularTab(t *testing.T) {
 	}
 }
 
-func TestTaxonomyPage(t *testing.T) {
+func TestRadioTabWaitsForEnter(t *testing.T) {
 	m := loadedBrowseModel(t)
 	_, cmd := m.Update(keyMsg("4"))
+	if m.mode != modeRadio {
+		t.Fatalf("按 4 应进入随心听页，实际 %v", m.mode)
+	}
+	if cmd != nil {
+		t.Fatal("进入随心听页不应自动播放，需等待 enter")
+	}
+	if m.radio {
+		t.Fatal("仅进入随心听页不应开启播放")
+	}
+	if cmd := m.openMode(modeRadio); cmd != nil {
+		t.Fatal("重复进入随心听页也不应自动拉取")
+	}
+
+	// enter 只随机挑选作品并展示音轨列表，不进入播放页。
+	_, cmd = m.Update(keyMsg("enter"))
+	if cmd == nil {
+		t.Fatal("随心听页按 enter 应随机拉取候选")
+	}
+	m.Update(radioReadyMsg{works: sampleWorks()})
+	if !m.radio {
+		t.Fatal("收到候选后应开启随心听")
+	}
+	if m.mode != modeRadio {
+		t.Fatalf("挑选作品后仍应停留在随心听页，实际 %v", m.mode)
+	}
+	if m.nowPlaying {
+		t.Fatal("按 enter 只应展示音轨列表，不应进入播放页")
+	}
+	if m.radioCurrent.ID != m.radioQueue[0].ID {
+		t.Fatalf("当前作品 = %d，期望 %d", m.radioCurrent.ID, m.radioQueue[0].ID)
+	}
+
+	// 详情加载完成后展示音轨列表，光标停在第一条音频，仍不播放。
+	m.Update(detailLoadedMsg{seq: m.seq, work: sampleWorks()[0], tracks: []api.TrackFile{
+		{Path: "01.mp3", Title: "第一轨", Kind: api.NodeAudio, URL: "http://example/01.mp3", Duration: 300},
+		{Path: "02.mp3", Title: "第二轨", Kind: api.NodeAudio, URL: "http://example/02.mp3", Duration: 600},
+	}})
+	if m.nowPlaying {
+		t.Fatal("音轨列表加载后不应自动播放")
+	}
+	if len(m.radioTracks) != 2 || m.radioCursor != 0 {
+		t.Fatalf("音轨 = %d，光标 = %d，期望 2/0", len(m.radioTracks), m.radioCursor)
+	}
+
+	// N 换一部作品，同样只刷新列表不播放。
+	_, cmd = m.Update(keyMsg("N"))
+	if cmd == nil {
+		t.Fatal("按 N 应换一部作品")
+	}
+
+	// 选中音轨后再按 enter，才进入播放页并播放。
+	m.radioTracks = []api.TrackFile{
+		{Path: "01.mp3", Title: "第一轨", Kind: api.NodeAudio, URL: "http://example/01.mp3", Duration: 300},
+		{Path: "02.mp3", Title: "第二轨", Kind: api.NodeAudio, URL: "http://example/02.mp3", Duration: 600},
+	}
+	m.radioCursor = 1
+	_, cmd = m.Update(keyMsg("enter"))
+	if cmd == nil {
+		t.Fatal("选中音轨后按 enter 应播放")
+	}
+	if !m.nowPlaying {
+		t.Fatal("播放选中音轨后应进入播放页")
+	}
+	if m.queueIdx != 1 || len(m.queue) != 2 {
+		t.Fatalf("播放选中音轨时 queueIdx = %d（队列 %d 条），期望 1/2", m.queueIdx, len(m.queue))
+	}
+
+	m.nowPlaying = false
+	m.Update(keyMsg("R"))
+	if m.radio {
+		t.Fatal("随心听页按 R 应停止")
+	}
+}
+
+func TestRadioSubtitlePreviewLoads(t *testing.T) {
+	m := loadedBrowseModel(t)
+	m.radio = true
+	m.radioCurrent = sampleWorks()[0]
+	m.radioTracks = []api.TrackFile{
+		{Path: "01.mp3", Title: "第一轨", Kind: api.NodeAudio, URL: "http://example/01.mp3", Subtitle: "http://example/01.lrc"},
+		{Path: "02.mp3", Title: "第二轨", Kind: api.NodeAudio, URL: "http://example/02.mp3"},
+	}
+	m.radioCursor = 0
+	cmd := m.ensureRadioSubtitle()
+	if cmd == nil {
+		t.Fatal("选中带字幕音轨时应加载字幕预览")
+	}
+	if !m.radioSubtitleLoading {
+		t.Fatal("应处于字幕加载状态")
+	}
+	m.Update(radioSubtitleLoadedMsg{seq: m.radioSubtitleSeq, key: m.radioSubtitleKey, track: &subtitleTrack{cues: []subtitleCue{{Text: "耳边的低语"}}}})
+	if m.radioSubtitleLoading {
+		t.Fatal("字幕加载完成后应结束加载状态")
+	}
+	if m.radioSubtitle == nil || len(m.radioSubtitle.cues) != 1 {
+		t.Fatalf("字幕预览 = %+v", m.radioSubtitle)
+	}
+
+	m.radioCursor = 1
+	if cmd := m.ensureRadioSubtitle(); cmd != nil {
+		t.Fatal("无字幕音轨不应触发加载")
+	}
+	if m.radioSubtitle != nil {
+		t.Fatal("切到无字幕音轨后应清空字幕预览")
+	}
+}
+
+func TestRadioBackFromPlaybackKeepsList(t *testing.T) {
+	m := loadedBrowseModel(t)
+	m.mode = modeRadio
+	m.radio = true
+	m.radioCurrent = sampleWorks()[0]
+	m.radioTracks = []api.TrackFile{
+		{Path: "01.mp3", Title: "第一轨", Kind: api.NodeAudio, URL: "http://example/01.mp3", Duration: 300, Subtitle: "http://example/01.lrc"},
+		{Path: "02.mp3", Title: "第二轨", Kind: api.NodeAudio, URL: "http://example/02.mp3", Duration: 600},
+	}
+	m.radioCursor = 1
+	m.queue = m.queueFromTracks(m.radioCurrent, m.radioTracks)
+	m.queueIdx = 1
+	m.nowPlaying = true
+
+	_, cmd := m.Update(keyMsg("esc"))
+	if m.nowPlaying {
+		t.Fatal("esc 应退出播放页")
+	}
+	if !m.radio {
+		t.Fatal("随心听播放页返回后不应关闭随心听")
+	}
+	if m.mode != modeRadio {
+		t.Fatalf("返回后应停留在随心听页，实际 %v", m.mode)
+	}
+	if len(m.radioTracks) != 2 || m.radioCursor != 1 {
+		t.Fatalf("返回后应保留音轨列表与光标，实际 %d/%d", len(m.radioTracks), m.radioCursor)
+	}
+	if cmd != nil {
+		t.Fatal("返回随心听页不应发起新请求")
+	}
+}
+
+func TestTaxonomyPage(t *testing.T) {
+	m := loadedBrowseModel(t)
+	_, cmd := m.Update(keyMsg("5"))
 	if cmd == nil {
 		t.Fatal("分类页首次进入应加载数据")
 	}
@@ -173,9 +315,9 @@ func TestTaxonomyPage(t *testing.T) {
 	if m.taxKind != 2 {
 		t.Fatalf("taxKind = %d，期望声优", m.taxKind)
 	}
-	m.Update(keyMsg("tab"))
+	m.Update(keyMsg("right"))
 	if m.taxKind != 0 {
-		t.Fatalf("tab 后 taxKind = %d，期望回到标签", m.taxKind)
+		t.Fatalf("right 后 taxKind = %d，期望回到标签", m.taxKind)
 	}
 	m.taxFilter = "舔"
 	if got := len(m.taxItems()); got != 1 {
@@ -234,6 +376,43 @@ func TestRadioStopsWhenDetailFails(t *testing.T) {
 	m.Update(detailLoadedMsg{seq: m.seq, err: errTestDetail})
 	if m.radio || m.radioPending {
 		t.Fatal("加载失败后应关闭随心听")
+	}
+}
+
+func TestRadioStopsOnManualPlay(t *testing.T) {
+	m := loadedBrowseModel(t)
+	m.radio = true
+	m.radioCurrent = sampleWorks()[0]
+	m.Update(playStartedMsg{seq: m.playSeq, track: player.Track{WorkID: sampleWorks()[1].ID}})
+	if m.radio {
+		t.Fatal("点播其他作品后应关闭随心听")
+	}
+	m.radio = true
+	m.Update(playStartedMsg{seq: m.playSeq, track: player.Track{WorkID: m.radioCurrent.ID}})
+	if !m.radio {
+		t.Fatal("播放随心听自身的作品不应关闭随心听")
+	}
+}
+
+func TestRadioShortcutStartsFromOtherTabs(t *testing.T) {
+	m := loadedBrowseModel(t)
+	_, cmd := m.Update(keyMsg("R"))
+	if m.mode != modeRadio {
+		t.Fatalf("R 应跳到随心听页，实际 %v", m.mode)
+	}
+	if cmd == nil {
+		t.Fatal("R 应开始随机拉取")
+	}
+	m.Update(radioReadyMsg{works: sampleWorks()})
+	if !m.radio {
+		t.Fatal("R 应开启随心听")
+	}
+	_, cmd = m.Update(keyMsg("R"))
+	if cmd != nil {
+		t.Fatal("已开启时按 R 不应再拉取")
+	}
+	if m.radio {
+		t.Fatal("已开启时按 R 应关闭")
 	}
 }
 

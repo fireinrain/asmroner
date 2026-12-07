@@ -141,7 +141,7 @@ func TestPendingActionReplaysAfterLogin(t *testing.T) {
 	m := newAuthModel(t, config.Default(), server.URL+"/api")
 	m.apiReady = false
 	m.authChecked = false
-	m.Update(keyMsg("5"))
+	m.Update(keyMsg("6"))
 	cmd := m.handleAPIProbe(apiProbeMsg{seq: m.probeSeq, mirror: "asmr-200"})
 	if cmd == nil {
 		t.Fatal("探测成功应触发登录")
@@ -199,9 +199,9 @@ func TestGuestLoginPagePrefillsGuest(t *testing.T) {
 	server := authServer(t)
 	m := newAuthModel(t, config.Default(), server.URL+"/api")
 
-	m.Update(keyMsg("8"))
+	m.Update(keyMsg("9"))
 	if m.mode != modeLogin {
-		t.Fatalf("按 8 应打开账户页，实际 %v", m.mode)
+		t.Fatalf("按 9 应打开账户页，实际 %v", m.mode)
 	}
 	if got := m.loginName.Value(); got != config.DefaultAccount {
 		t.Fatalf("用户名预填 = %q，期望 %q", got, config.DefaultAccount)

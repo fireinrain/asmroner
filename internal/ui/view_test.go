@@ -108,6 +108,71 @@ func TestViewRenderDetail(t *testing.T) {
 	}
 }
 
+func TestRadioViewShowsWorkAndTracks(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m.mode = modeRadio
+	m.radio = true
+	m.radioQueue = sampleWorks()
+	m.radioIdx = 1
+	m.radioCurrent = sampleWorks()[0]
+	m.radioTracks = []api.TrackFile{
+		{Path: "01.mp3", Title: "第一轨", Kind: api.NodeAudio, URL: "http://example/01.mp3", Duration: 300},
+		{Path: "folder/02.mp3", Title: "第二轨", Kind: api.NodeAudio, URL: "http://example/02.mp3", Duration: 600},
+	}
+	m.radioCursor = 1
+	view := m.View()
+	if lines := strings.Split(view, "\n"); len(lines) != 40 {
+		t.Fatalf("随心听页高度 = %d，期望 40", len(lines))
+	}
+	for _, want := range []string{"治愈系耳语合集", "静音工作室", "小铃", "第一轨", "第二轨"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("随心听页应展示 %q", want)
+		}
+	}
+}
+
+func TestRadioViewShowsSubtitlePreview(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m.mode = modeRadio
+	m.radio = true
+	m.radioQueue = sampleWorks()
+	m.radioIdx = 1
+	m.radioCurrent = sampleWorks()[0]
+	m.radioTracks = []api.TrackFile{
+		{Path: "01.mp3", Title: "第一轨", Kind: api.NodeAudio, URL: "http://example/01.mp3", Duration: 300, Subtitle: "http://example/01.lrc"},
+	}
+	m.radioCursor = 0
+	m.radioSubtitle = &subtitleTrack{cues: []subtitleCue{{Text: "耳边的低语"}}}
+	view := m.View()
+	if lines := strings.Split(view, "\n"); len(lines) != 40 {
+		t.Fatalf("随心听页高度 = %d，期望 40", len(lines))
+	}
+	for _, want := range []string{"字幕预览", "耳边的低语", "第一轨"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("随心听页应展示 %q", want)
+		}
+	}
+	// 音频行的类型标记应为「音」，字幕提示位于行末，避免被误读成类型标记。
+	row := ""
+	for _, line := range strings.Split(view, "\n") {
+		if strings.Contains(line, "第一轨") {
+			row = line
+			break
+		}
+	}
+	if row == "" {
+		t.Fatal("未找到第一轨的音轨行")
+	}
+	if !strings.Contains(row, "音") {
+		t.Fatalf("音频行类型标记应为「音」，实际 %q", row)
+	}
+	if !strings.HasSuffix(strings.TrimRight(row, " │"), "带字幕") {
+		t.Fatalf("字幕提示应位于行末，实际 %q", row)
+	}
+}
+
 func TestPlayQueueAtShowsBufferingImmediately(t *testing.T) {
 	m := newTestModel(t)
 	m.Update(tea.WindowSizeMsg{Width: 110, Height: 32})
@@ -207,7 +272,7 @@ func TestProgressBarWidth(t *testing.T) {
 func TestViewRenderSettingsInteractive(t *testing.T) {
 	m := newTestModel(t)
 	m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
-	m.Update(keyMsg("7"))
+	m.Update(keyMsg("8"))
 	m.settingCursor = 2
 	view := m.View()
 	lines := strings.Split(view, "\n")

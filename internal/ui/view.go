@@ -151,6 +151,8 @@ func (m *Model) viewBody(height int, snap player.Snapshot) string {
 		return m.loginView(height)
 	case modeTaxonomy:
 		return m.taxonomyView(height)
+	case modeRadio:
+		return m.radioView(height, snap)
 	}
 	return m.worksView(height, snap)
 }
@@ -206,7 +208,7 @@ func (m *Model) worksView(height int, snap player.Snapshot) string {
 func trackCatMark(file api.TrackFile) string {
 	switch trackCategoryOf(file) {
 	case trackCatAudio:
-		return "♪"
+		return "音"
 	case trackCatSubtitle:
 		return "文"
 	case trackCatImage:
@@ -278,7 +280,7 @@ func (m *Model) taxonomyView(height int) string {
 	if m.taxFilter != "" {
 		title = fmt.Sprintf("分类检索 · %s · 筛选「%s」%d/%d 项 · esc 清除", taxKindLabels[m.taxKind], m.taxFilter, len(items), m.taxRawCount())
 	}
-	title += " · tab 切换 · enter 查看 · F 过滤"
+	title += " · ←/→ 切组 · enter 查看 · F 过滤"
 	return m.panel(title, strings.Join(lines, "\n"), m.width, height, true)
 }
 
@@ -478,6 +480,127 @@ func (m *Model) renderWorkRow(work api.Work, selected, playing bool, width int) 
 	return row
 }
 
+// radioView 渲染随心听页：左侧作品信息与音轨列表，右侧在选中音轨带字幕时展示字幕预览。
+func (m *Model) radioView(height int, snap player.Snapshot) string {
+	if m.radio && m.radioCurrent.ID != 0 && m.width >= 90 && m.radioSelectedHasSubtitle() {
+		rightW := 38
+		return lipgloss.JoinHorizontal(lipgloss.Top,
+			m.radioTrackPanel(m.width-rightW, height, snap),
+			m.radioSubtitlePanel(rightW, height))
+	}
+	return m.radioTrackPanel(m.width, height, snap)
+}
+
+func (m *Model) radioTrackPanel(width, height int, snap player.Snapshot) string {
+	innerW := width - 2
+	if innerW < 1 {
+		innerW = 1
+	}
+	contentH := height - 3
+	if contentH < 1 {
+		contentH = 1
+	}
+	title := "随心听 · 随机连续播放"
+	lines := make([]string, 0, contentH)
+	switch {
+	case !m.radio:
+		title = "随心听"
+		lines = append(lines, m.styles.Hint.Render("  按 enter 随机挑选一部作品"))
+		lines = append(lines, "")
+		lines = append(lines, m.styles.Muted.Render("  选中音轨后再按 enter 才会开始播放，R 关闭随心听"))
+	case m.radioCurrent.ID == 0:
+		spinner := spinnerFrames[m.spinner%len(spinnerFrames)]
+		lines = append(lines, "  "+m.styles.Muted.Render(spinner+" 正在挑选随机作品…"))
+	default:
+		work := m.radioCurrent
+		title = fmt.Sprintf("随心听 · 随机连续播放 · %d/%d", m.radioIdx, len(m.radioQueue))
+		lines = append(lines, m.workHeadLine(work, false, true, innerW))
+		lines = append(lines, m.workMetaLine(work, false, innerW))
+		detail := ""
+		if names := work.VaNames(); len(names) > 0 {
+			detail = "声优 " + strings.Join(names, "、")
+		}
+		if len(work.Tags) > 0 {
+			tags := make([]string, 0, len(work.Tags))
+			for _, tag := range work.Tags {
+				tags = append(tags, tag.Name)
+			}
+			if detail != "" {
+				detail += " · "
+			}
+			detail += "标签 " + strings.Join(tags, "、")
+		}
+		if work.HasSubtitle {
+			if detail != "" {
+				detail += " · "
+			}
+			detail += "含字幕"
+		}
+		if detail != "" {
+			lines = append(lines, m.styles.Muted.Render(truncate("  "+detail, innerW)))
+		}
+		lines = append(lines, "")
+		lines = append(lines, m.trackCatBarOf(m.radioTrackCounts(), m.radioFilter, innerW))
+		view := m.radioTrackView()
+		if len(view) == 0 {
+			msg := "当前分类没有文件，按 t 切换到其他分类"
+			if len(m.radioTracks) == 0 {
+				msg = m.spinnerChar() + " 正在加载音轨…"
+			}
+			lines = append(lines, m.styles.Muted.Render(msg))
+		} else {
+			limit := contentH - len(lines)
+			if limit < 0 {
+				limit = 0
+			}
+			lines = append(lines, m.trackRowsLines(view, m.radioCursor, m.radioOffset, limit, innerW, func(file api.TrackFile) bool {
+				return snap.Track.WorkID == work.ID && snap.Track.Path == file.Path && snap.Track.Title == file.Title
+			})...)
+		}
+	}
+	for len(lines) < contentH {
+		lines = append(lines, "")
+	}
+	if len(lines) > contentH {
+		lines = lines[:contentH]
+	}
+	return m.panel(title, strings.Join(lines, "\n"), width, height, true)
+}
+
+// radioSubtitlePanel 展示随心听选中音轨的字幕预览。
+func (m *Model) radioSubtitlePanel(width, height int) string {
+	innerW := width - 2
+	if innerW < 1 {
+		innerW = 1
+	}
+	rows := height - 3
+	if rows < 1 {
+		rows = 1
+	}
+	lines := make([]string, 0, rows)
+	switch {
+	case m.radioSubtitleLoading:
+		lines = append(lines, m.styles.Muted.Render(m.spinnerChar()+" 正在加载字幕…"))
+	case m.radioSubtitle == nil || len(m.radioSubtitle.cues) == 0:
+		lines = append(lines, m.styles.Muted.Render("该音轨没有可用字幕"))
+		lines = append(lines, "")
+		lines = append(lines, m.styles.Muted.Render("按 enter 播放该音轨"))
+	default:
+		cues := m.radioSubtitle.cues
+		for i := 0; i < len(cues) && len(lines) < rows; i++ {
+			stamp := formatDuration(cues[i].Start)
+			lines = append(lines, m.styles.Muted.Render(truncate(fmt.Sprintf("%s  %s", stamp, cues[i].Text), innerW-2)))
+		}
+	}
+	for len(lines) < rows {
+		lines = append(lines, "")
+	}
+	if len(lines) > rows {
+		lines = lines[:rows]
+	}
+	return m.panel("字幕预览", strings.Join(lines, "\n"), width, height, false)
+}
+
 func (m *Model) previewPanel(width, height int, snap player.Snapshot) string {
 	innerW := width - 2
 	lines := make([]string, 0, height-2)
@@ -569,47 +692,9 @@ func (m *Model) trackPanel(width, height int, snap player.Snapshot) string {
 		}
 		lines = append(lines, m.styles.Muted.Render(msg))
 	}
-	end := m.trackOffset + rows
-	if end > len(view) {
-		end = len(view)
-	}
-	for i := m.trackOffset; i < end; i++ {
-		file := view[i]
-		selected := i == m.trackCursor
-		current := snap.Track.WorkID == m.detail.ID && snap.Track.Path == file.Path && snap.Track.Title == file.Title
-		marker := " "
-		markerStyle := m.styles.Muted
-		if current {
-			marker = "▶"
-			markerStyle = m.styles.Accent
-		}
-		dur := formatDuration(secondsToDuration(file.Duration))
-		name := file.Title
-		if name == "" {
-			name = file.Path
-		}
-		prefix := ""
-		if dir := dirOf(file.Path); dir != "" {
-			prefix = m.styles.Muted.Render(truncate(dir, 14) + "/")
-		}
-		kind := trackCatMark(file)
-		nameWidth := width - 2 - 4 - 2 - 2 - 8 - 2
-		if nameWidth < 10 {
-			nameWidth = 10
-		}
-		row := fmt.Sprintf("%s %3d %s %s%s %s",
-			markerStyle.Render(marker),
-			i+1,
-			m.styles.Muted.Render(kind),
-			m.styles.Muted.Render(fmt.Sprintf("%7s", dur)),
-			prefix,
-			truncate(name, nameWidth),
-		)
-		if selected {
-			row = m.styles.RowSelected.Width(width - 2).Render(truncate(row, width-2))
-		}
-		lines = append(lines, row)
-	}
+	lines = append(lines, m.trackRowsLines(view, m.trackCursor, m.trackOffset, rows, width-2, func(file api.TrackFile) bool {
+		return snap.Track.WorkID == m.detail.ID && snap.Track.Path == file.Path && snap.Track.Title == file.Title
+	})...)
 	for len(lines) < height-3 {
 		lines = append(lines, "")
 	}
@@ -621,7 +706,11 @@ func (m *Model) trackPanel(width, height int, snap player.Snapshot) string {
 
 // trackCatBar 渲染分类标签行：当前分类高亮，括号内是该类文件数量。
 func (m *Model) trackCatBar(width int) string {
-	counts := m.trackCounts()
+	return m.trackCatBarOf(m.trackCounts(), m.trackFilter, width)
+}
+
+// trackCatBarOf 按给定统计与选中分类渲染分类标签行。
+func (m *Model) trackCatBarOf(counts [trackCatTotal]int, filter, width int) string {
 	parts := make([]string, 0, trackCatTotal+1)
 	all := 0
 	for i := 0; i < trackCatTotal; i++ {
@@ -636,7 +725,7 @@ func (m *Model) trackCatBar(width int) string {
 			count = counts[i-1]
 		}
 		text := fmt.Sprintf("%s %d", label, count)
-		if i-1 == m.trackFilter {
+		if i-1 == filter {
 			parts = append(parts, m.styles.TabActive.Render(text))
 		} else {
 			parts = append(parts, m.styles.Tab.Render(text))
@@ -647,6 +736,66 @@ func (m *Model) trackCatBar(width int) string {
 		bar = ansi.Truncate(bar, width, "…")
 	}
 	return bar
+}
+
+// trackRowsLines 渲染音轨列表行，current 用于标记正在播放的音轨。
+func (m *Model) trackRowsLines(files []api.TrackFile, cursor, offset, limit, contentW int, current func(api.TrackFile) bool) []string {
+	if limit <= 0 {
+		return nil
+	}
+	end := offset + limit
+	if end > len(files) {
+		end = len(files)
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	lines := make([]string, 0, end-offset)
+	for i := offset; i < end; i++ {
+		file := files[i]
+		selected := i == cursor
+		playing := current != nil && current(file)
+		marker := " "
+		markerStyle := m.styles.Muted
+		if playing {
+			marker = "▶"
+			markerStyle = m.styles.Accent
+		}
+		dur := formatDuration(secondsToDuration(file.Duration))
+		name := file.Title
+		if name == "" {
+			name = file.Path
+		}
+		prefix := ""
+		if dir := dirOf(file.Path); dir != "" {
+			prefix = m.styles.Muted.Render(truncate(dir, 14) + "/")
+		}
+		kind := trackCatMark(file)
+		subTag := ""
+		subWidth := 0
+		if audioFileKind(file) && file.Subtitle != "" {
+			subTag = " " + m.styles.Success.Render("|带字幕")
+			subWidth = lipgloss.Width(subTag)
+		}
+		nameWidth := contentW - 2 - 4 - 2 - 2 - 8 - 2 - subWidth
+		if nameWidth < 10 {
+			nameWidth = 10
+		}
+		row := fmt.Sprintf("%s %3d %s %s%s %s",
+			markerStyle.Render(marker),
+			i+1,
+			m.styles.Muted.Render(kind),
+			m.styles.Muted.Render(fmt.Sprintf("%7s", dur)),
+			prefix,
+			truncate(name, nameWidth),
+		)
+		row += subTag
+		if selected {
+			row = m.styles.RowSelected.Width(contentW).Render(truncate(row, contentW))
+		}
+		lines = append(lines, row)
+	}
+	return lines
 }
 
 func (m *Model) detailPanel(width, height int, snap player.Snapshot) string {
@@ -1054,9 +1203,9 @@ func (m *Model) loginView(height int) string {
 		}
 	}
 	if m.registering {
-		b.WriteString("\n  tab 切换字段 · enter 注册并登录 · ctrl+r 返回登录 · esc 返回\n")
+		b.WriteString("\n  ↑/↓ 切换字段 · tab 切标签 · enter 注册并登录 · ctrl+r 返回登录 · esc 返回\n")
 	} else {
-		b.WriteString("\n  tab 切换字段 · enter 登录 · ctrl+r 注册新账户 · esc 返回\n")
+		b.WriteString("\n  ↑/↓ 切换字段 · tab 切标签 · enter 登录 · ctrl+r 注册新账户 · esc 返回\n")
 	}
 	if m.loginHint != "" {
 		b.WriteString("  " + m.styles.Warning.Render(m.loginHint) + "\n")
@@ -1114,17 +1263,17 @@ func (m *Model) pickerPanel(height int) string {
 func (m *Model) helpPanel(width, height int) string {
 	sections := [][2]string{
 		{"当前页面", m.modeHints() + " · " + m.pageName()},
-		{"导航", "1 浏览  2 最近  3 热门  4 分类  5 播放列表  6 收藏  7 设置  8 账户  tab 切换  ←/→ 翻页  / 搜索  F 筛选  J 定位  : 命令"},
-		{"随心听", "R 开启/关闭  自动随机或按你的口味连续播放  也可 :radio / :radio off"},
+		{"导航", "1 浏览  2 最近  3 热门  4 随心听  5 分类  6 播放列表  7 收藏  8 设置  9 账户  tab 循环切标签  ←/→ 翻页  / 搜索  F 筛选  J 定位  : 命令"},
+		{"随心听", "4 打开随心听页  enter 随机挑选作品  j/k 选音轨  enter 播放选中  N 换一部  t/T 分类  R 开启/关闭"},
 		{"列表", "j/k 或 ↑/↓ 上下  ctrl+d/u 翻页  g/G 首尾  enter 详情  P 播放  v 播放页  a 收藏  f 评分  l 收听状态  D 删除评分"},
 		{"排序", "s 切换排序  S 切换升降序  ←/→ 或 ctrl+←/→ 翻页"},
 		{"详情", "j/k 或 ↑/↓ 音轨  t/T 切换分类（全部/音频/字幕/图片/文档）  enter 播放  P 全部播放  c 封面  esc 返回"},
-		{"播放页", "v 打开/esc 关闭  封面 + 同步字幕（有字幕文件时）  j/k 相似推荐  enter 打开  space 播放/暂停  n/p 切歌"},
+		{"播放页", "v 打开/esc 关闭  封面 + 同步字幕（有字幕文件时）  j/k 相似推荐  enter 打开  space 播放/暂停  n/p 切歌  tab 关页并切标签"},
 		{"播放", "space 播放/暂停  n/p 上/下一首  ←/→ 5秒  [/] 30秒  ↑/↓ 音量  m 静音  </> 倍速"},
 		{"鼠标", "滚轮滚动列表 点击选中条目 点击顶部标签切页 点击进度条跳转"},
 		{"命令", "sort rating | goto RJ012345 | vol 60 | speed 1.5 | filter 关键词 | theme dark | cache 1GB | cache clear"},
 		{"命令2", "tag 12 | circle 社团ID | va 声优ID | popular | neighbors RJ012345 | vote 标签ID up|down | sleep 30"},
-		{"分类", "4 打开分类页  1/2/3 或 tab 切换标签/社团/声优  F 过滤  enter 查看作品  esc 先清筛选再退出"},
+		{"分类", "5 打开分类页  1/2/3 或 ←/→ 切换标签/社团/声优  F 过滤  enter 查看作品  esc 先清筛选再退出"},
 		{"命令3", "mirror asmr-one | proxy http://127.0.0.1:7890 | proxy off | stats | login | logout | radio | radio off"},
 		{"命令4", "version | update check | update | uninstall（需 yes 确认，yes --all 一并删除数据）"},
 		{"播放列表", "enter 打开  c 新建  e 重命名  d 删除  L 点赞  R 刷新  x 移出作品"},
@@ -1160,6 +1309,8 @@ func (m *Model) pageName() string {
 		return "热门推荐"
 	case modeRecent:
 		return "最近播放"
+	case modeRadio:
+		return "随心听"
 	case modeTaxonomy:
 		return "分类检索"
 	case modeSettings:
@@ -1287,7 +1438,7 @@ func (m *Model) viewHintLine() string {
 		return " " + m.styles.Error.Render(truncate(m.lastErr, m.width-2))
 	}
 	if m.nowPlaying {
-		return " " + m.styles.Hint.Render(truncate("space 暂停 · n/p 切歌 · ←/→ 5s · ↑/↓ 音量 · esc 返回", m.width-2))
+		return " " + m.styles.Hint.Render(truncate("space 暂停 · n/p 切歌 · ←/→ 5s · ↑/↓ 音量 · esc 返回 · tab 切标签", m.width-2))
 	}
 	return " " + m.styles.Hint.Render(truncate(m.modeHints(), m.width-2))
 }
@@ -1300,9 +1451,9 @@ func (m *Model) modeHints() string {
 	case modePlaylists:
 		return "j/k 或 ↑/↓ 移动 · enter 打开 · c 新建 · e 重命名 · d 删除 · ? 帮助"
 	case modeSettings:
-		return "j/k 或 ↑/↓ 选择 · enter 修改 · t 测试连通 · c 清理缓存 · tab 切页"
+		return "j/k 或 ↑/↓ 选择 · enter 修改 · t 测试连通 · c 清理缓存 · tab 切标签"
 	case modeLogin:
-		return "tab/↑↓ 切换 · enter 登录 · ctrl+r 注册 · esc 返回"
+		return "↑↓ 切换字段 · enter 登录 · ctrl+r 注册 · tab 切标签 · esc 返回"
 	case modeTaxonomy:
 		if m.taxFiltering {
 			suffix := "  enter 保留 · esc 取消"
@@ -1312,13 +1463,18 @@ func (m *Model) modeHints() string {
 			return "过滤 " + m.taxFilterInput.Value() + suffix
 		}
 		if m.taxFilter != "" {
-			return fmt.Sprintf("筛选「%s」%d/%d 项 · j/k 或 ↑/↓ 移动 · enter 查看 · F 修改 · esc 清除 · 1/2/3 切组", m.taxFilter, len(m.taxItems()), m.taxRawCount())
+			return fmt.Sprintf("筛选「%s」%d/%d 项 · j/k 或 ↑/↓ 移动 · enter 查看 · F 修改 · esc 清除 · 1/2/3 或 ←/→ 切组", m.taxFilter, len(m.taxItems()), m.taxRawCount())
 		}
-		return "j/k 或 ↑/↓ 移动 · 1/2/3 切换标签/社团/声优 · F 过滤 · enter 查看 · esc 返回"
+		return "j/k 或 ↑/↓ 移动 · 1/2/3 或 ←/→ 切换分组 · F 过滤 · enter 查看 · tab 切标签 · esc 返回"
 	case modeRecent:
-		return "j/k 或 ↑/↓ 移动 · enter 详情 · P 播放 · R 随心听 · esc 返回 · ? 帮助"
+		return "j/k 或 ↑/↓ 移动 · enter 详情 · P 播放 · esc 返回 · ? 帮助"
+	case modeRadio:
+		if m.radio {
+			return "j/k 选音轨 · enter 播放选中 · N 换一部 · t/T 分类 · R 停止 · tab 切标签 · esc 返回"
+		}
+		return "enter 随机挑选作品 · tab 切标签 · esc 返回 · ? 帮助"
 	}
-	hints := "j/k 或 ↑/↓ 移动 · tab 切页 · ←/→ 翻页 · enter 详情 · P 播放 · v 播放页 · / 搜索 · F 筛选 · ? 帮助"
+	hints := "j/k 或 ↑/↓ 移动 · tab 切标签 · ←/→ 翻页 · enter 详情 · P 播放 · v 播放页 · / 搜索 · F 筛选 · ? 帮助"
 	if m.filter != "" {
 		hints = fmt.Sprintf("筛选「%s」%d 项 · F 修改 · esc 清除 · enter 详情 · ? 帮助", m.filter, len(m.works))
 	}

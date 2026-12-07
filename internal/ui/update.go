@@ -68,6 +68,9 @@ func (m *Model) handleAPIProbe(msg apiProbeMsg) tea.Cmd {
 		m.setupReason = setupReasonUnreachable
 		m.probeAfter = nil
 		m.mode = modeSettings
+		if m.radio && m.radioCurrent.ID == 0 && len(m.radioQueue) == 0 {
+			m.radio = false
+		}
 		m.lastErr = m.probeFailureHint(msg.err)
 		m.setToast("无法连接 API：" + m.lastErr)
 		return nil
@@ -178,7 +181,7 @@ func (m *Model) authGate(err error) (tea.Cmd, bool) {
 
 // networkFailureToast 生成网络失败提示，引导用户进入设置页处理代理。
 func (m *Model) networkFailureToast(prefix string, err error) {
-	m.setToast(prefix + "：" + m.probeFailureHint(err) + "（按 7 打开设置页）")
+	m.setToast(prefix + "：" + m.probeFailureHint(err) + "（按 8 打开设置页）")
 }
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -276,6 +279,26 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, nil
+	case radioSubtitleLoadedMsg:
+		if msg.seq != m.radioSubtitleSeq {
+			return m, nil
+		}
+		m.radioSubtitleLoading = false
+		if msg.key != m.radioSubtitleKey {
+			return m, nil
+		}
+		if msg.err != nil {
+			m.radioSubtitle = m.subtitles[msg.key]
+			return m, nil
+		}
+		m.radioSubtitle = msg.track
+		if msg.track != nil {
+			if m.subtitles == nil {
+				m.subtitles = map[string]*subtitleTrack{}
+			}
+			m.subtitles[msg.key] = msg.track
+		}
+		return m, nil
 	case subtitleLoadedMsg:
 		if msg.seq != m.subtitleSeq {
 			return m, nil
@@ -345,8 +368,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.radio = true
 		m.radioQueue = candidates
 		m.radioIdx = 0
-		m.setStatus("随心听已开启：随机连续播放")
-		return m, m.radioPlayNext()
+		m.radioAutoPlay = msg.auto
+		if msg.auto {
+			m.setStatus("随心听已开启：随机连续播放")
+		}
+		return m, m.radioLoadNext(msg.auto)
 	case registrationStatusMsg:
 		m.regChecked = msg.err == nil
 		m.regOpen = msg.open
@@ -436,7 +462,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.guest {
 			m.guestFailed = true
 			m.loading = false
-			m.setStatus("访客自动登录失败，可按 8 手动登录，或按 7 检查网络与代理")
+			m.setStatus("访客自动登录失败，可按 9 手动登录，或按 8 检查网络与代理")
 		} else {
 			m.setToast("自动登录失败：" + describeErr(msg.err))
 			m.promptLogin("自动登录失败，请重新输入密码")
@@ -521,6 +547,10 @@ func (m *Model) handlePlayStarted(msg playStartedMsg) tea.Cmd {
 		m.setToast("播放失败：" + msg.err.Error())
 		return nil
 	}
+	// 用户在随心听之外点播了别的作品时关闭随心听，避免播完后被随机续播打断。
+	if m.radio && m.radioCurrent.ID != 0 && msg.track.WorkID != m.radioCurrent.ID {
+		m.radioStop()
+	}
 	m.npTitle = ""
 	m.npWorkID = 0
 	m.setStatus(fmt.Sprintf("正在播放 %s", msg.track.Title))
@@ -600,7 +630,12 @@ func (m *Model) handleDetailLoaded(msg detailLoadedMsg) (tea.Model, tea.Cmd) {
 	m.trackFilter = -1
 	radioPending := m.radioPending
 	m.radioPending = false
-	if !radioPending {
+	if radioPending {
+		m.radioTracks = msg.tracks
+		m.radioCursor = 0
+		m.radioOffset = 0
+		m.radioFilter = -1
+	} else {
 		m.prevMode = m.mode
 		m.mode = modeDetail
 	}
@@ -617,12 +652,23 @@ func (m *Model) handleDetailLoaded(msg detailLoadedMsg) (tea.Model, tea.Cmd) {
 	attachSubtitles(m.tracks)
 	m.queue = m.queueFromTracks(msg.work, m.tracks)
 	if radioPending {
-		if len(m.queue) == 0 {
-			m.setToast("《" + msg.work.DisplayTitle() + "》没有可播放音轨，跳过")
-			return m, m.radioPlayNext()
+		auto := m.radioAutoPlay
+		m.radioAutoPlay = false
+		if auto {
+			if len(m.queue) == 0 {
+				m.setToast("《" + msg.work.DisplayTitle() + "》没有可播放音轨，跳过")
+				return m, m.radioPlayNext()
+			}
+			m.queueIdx = 0
+			m.radioCursor = m.radioCursorForTrack(m.queue[0].Path, m.queue[0].Title)
+			m.radioOffset = clampOffset(m.radioCursor, 0, m.radioTrackRows())
+			return m, tea.Batch(m.playQueueAt(0, 0), m.ensureRadioSubtitle())
 		}
 		m.queueIdx = 0
-		return m, m.playQueueAt(0, 0)
+		m.radioCursor = m.firstAudioTrackIndex()
+		m.radioOffset = clampOffset(m.radioCursor, 0, m.radioTrackRows())
+		m.setStatus("随心听：选择音轨后按 enter 播放")
+		return m, m.ensureRadioSubtitle()
 	}
 	history, hasHistory := m.loadHistory(msg.work.ID)
 	if !m.autoplay && hasHistory && history.PositionMS > 0 {
@@ -834,7 +880,7 @@ func (m *Model) handleAuthExpired() tea.Cmd {
 	if m.cfg.IsGuest() {
 		if m.guestFailed {
 			m.loading = false
-			m.setToast("访客自动登录失败，请按 8 打开账户页手动登录，或按 7 检查网络与代理")
+			m.setToast("访客自动登录失败，请按 9 打开账户页手动登录，或按 8 检查网络与代理")
 			return wait
 		}
 		m.authPending = true
@@ -856,9 +902,12 @@ func (m *Model) updateLogin(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.leaveTo(target)
 	case "ctrl+r":
 		return m, m.toggleRegisterMode()
-	case "tab", "shift+tab", "down", "up":
-		back := msg.String() == "shift+tab" || msg.String() == "up"
-		m.moveLoginFocus(back)
+	case "tab":
+		return m, m.cycleTab(1)
+	case "shift+tab":
+		return m, m.cycleTab(-1)
+	case "down", "up":
+		m.moveLoginFocus(msg.String() == "up")
 		return m, nil
 	case "enter":
 		return m, m.submitLoginForm()
@@ -1016,6 +1065,8 @@ func (m *Model) scrollBy(delta int) tea.Cmd {
 		return nil
 	}
 	switch m.mode {
+	case modeRadio:
+		return nil
 	case modeSettings:
 		m.moveSetting(delta)
 		return nil
@@ -1060,6 +1111,7 @@ func appTabs() []tabEntry {
 		{"浏览", modeBrowse},
 		{"最近", modeRecent},
 		{"热门", modePopular},
+		{"随心听", modeRadio},
 		{"分类", modeTaxonomy},
 		{"播放列表", modePlaylists},
 		{"收藏", modeReviews},
@@ -1138,6 +1190,9 @@ func (m *Model) openMode(target mode) tea.Cmd {
 		m.taxFiltering = false
 		m.taxFilterInput.Blur()
 	}
+	if target != modeLogin {
+		m.blurLoginInputs()
+	}
 	m.rememberTab(target)
 	switch target {
 	case modeBrowse:
@@ -1152,6 +1207,8 @@ func (m *Model) openMode(target mode) tea.Cmd {
 		return m.openLoginPage()
 	case modePopular:
 		return m.openPopular()
+	case modeRadio:
+		return m.openRadio()
 	case modeRecent:
 		return m.openRecent()
 	case modeTaxonomy:
@@ -1232,6 +1289,17 @@ func (m *Model) clickBody(x, y int) tea.Cmd {
 		}
 		m.taxCursor = index
 		return nil
+	case modeRadio:
+		if m.radioCurrent.ID == 0 {
+			return nil
+		}
+		index := m.radioOffset + line - m.radioInfoRows()
+		view := m.radioTrackView()
+		if index < 0 || index >= len(view) {
+			return nil
+		}
+		m.radioCursor = index
+		return m.ensureRadioSubtitle()
 	}
 	index := m.offset + line/m.rowHeight()
 	if index < 0 || index >= len(m.works) {
@@ -1284,6 +1352,13 @@ func (m *Model) updateKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.nowPlaying {
 		return m.updateNowPlayingKeys(msg)
 	}
+	// tab 始终用于在顶部标签之间循环，页面内部的切换改用方向键与数字键。
+	if key == "tab" {
+		return m, m.cycleTab(1)
+	}
+	if key == "shift+tab" {
+		return m, m.cycleTab(-1)
+	}
 	if m.mode == modeSettings && (key == "g" || key == "G") {
 		return m.updateSettingsKeys(msg)
 	}
@@ -1300,14 +1375,6 @@ func (m *Model) updateKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "?":
 		m.helpOpen = true
 		return m, nil
-	case "R":
-		if m.mode != modePlaylists && m.mode != modeLogin {
-			if m.radio {
-				m.radioStop()
-				return m, nil
-			}
-			return m, m.gateAPI(func() tea.Cmd { return m.radioStartCmd() })
-		}
 	case "1":
 		return m, m.openMode(modeBrowse)
 	case "2":
@@ -1315,15 +1382,32 @@ func (m *Model) updateKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "3":
 		return m, m.openMode(modePopular)
 	case "4":
-		return m, m.openMode(modeTaxonomy)
+		return m, m.openMode(modeRadio)
 	case "5":
-		return m, m.openMode(modePlaylists)
+		return m, m.openMode(modeTaxonomy)
 	case "6":
-		return m, m.openMode(modeReviews)
+		return m, m.openMode(modePlaylists)
 	case "7":
-		return m, m.openMode(modeSettings)
+		return m, m.openMode(modeReviews)
 	case "8":
+		return m, m.openMode(modeSettings)
+	case "9":
 		return m, m.openMode(modeLogin)
+	case "R":
+		if m.mode != modePlaylists && m.mode != modeLogin {
+			if m.radio {
+				m.radioStop()
+				return m, nil
+			}
+			m.rememberTab(modeRadio)
+			m.mode = modeRadio
+			m.radioAutoPlay = true
+			start := func() tea.Cmd { return m.radioStartCmd() }
+			if cmd := m.gateAPI(start); cmd != nil {
+				return m, cmd
+			}
+			return m, start()
+		}
 	case "/":
 		m.searching = true
 		m.searchInput.SetValue("")
@@ -1334,10 +1418,6 @@ func (m *Model) updateKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.commandInput.SetValue("")
 		m.commandInput.Focus()
 		return m, textinput.Blink
-	case "tab":
-		return m, m.cycleTab(1)
-	case "shift+tab":
-		return m, m.cycleTab(-1)
 	case " ":
 		m.player.Toggle()
 		return m, nil
@@ -1346,6 +1426,10 @@ func (m *Model) updateKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "p":
 		return m, m.prevTrack()
 	case "left":
+		if m.mode == modeRadio {
+			m.moveRadioCursor(-m.radioTrackRows(), m.radioTrackRows(), m.radioTrackView())
+			return m, m.ensureRadioSubtitle()
+		}
 		if m.mode == modeDetail {
 			return m, m.trackPageBy(-1)
 		}
@@ -1354,6 +1438,10 @@ func (m *Model) updateKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.pageBy(-1)
 	case "right":
+		if m.mode == modeRadio {
+			m.moveRadioCursor(m.radioTrackRows(), m.radioTrackRows(), m.radioTrackView())
+			return m, m.ensureRadioSubtitle()
+		}
 		if m.mode == modeDetail {
 			return m, m.trackPageBy(1)
 		}
@@ -1402,11 +1490,24 @@ func (m *Model) updateKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, refresh()
 	case "g":
+		if m.mode == modeRadio {
+			m.radioCursor = 0
+			m.radioOffset = 0
+			return m, m.ensureRadioSubtitle()
+		}
 		m.cursor = 0
 		m.offset = 0
 		m.refreshCover()
 		return m, m.maybeLoadCover()
 	case "G":
+		if m.mode == modeRadio {
+			view := m.radioTrackView()
+			if len(view) > 0 {
+				m.radioCursor = len(view) - 1
+				m.radioOffset = clampOffset(m.radioCursor, m.radioOffset, m.radioTrackRows())
+			}
+			return m, m.ensureRadioSubtitle()
+		}
 		if len(m.works) > 0 {
 			m.cursor = len(m.works) - 1
 			m.ensureVisible()
@@ -1418,6 +1519,8 @@ func (m *Model) updateKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch m.mode {
 	case modeBrowse, modePopular, modeRecent, modePlaylistWorks, modeReviews, modeDetail:
 		return m.updateListKeys(msg)
+	case modeRadio:
+		return m.updateRadioKeys(msg)
 	case modePlaylists:
 		return m.updatePlaylistKeys(msg)
 	case modeTaxonomy:
@@ -1450,9 +1553,21 @@ func (m *Model) updateNowPlayingKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc", "v":
 		m.nowPlaying = false
 		if m.radio {
-			m.radioStop()
+			// 随心听播放页返回时保留随心听状态，回到当前作品的音轨列表。
+			m.mode = modeRadio
+			return m, m.ensureRadioSubtitle()
 		}
 		return m, nil
+	case "tab", "shift+tab":
+		m.nowPlaying = false
+		if m.radio {
+			m.radioStop()
+		}
+		delta := 1
+		if msg.String() == "shift+tab" {
+			delta = -1
+		}
+		return m, m.cycleTab(delta)
 	case "j":
 		if len(m.npNeighbors) > 0 {
 			if m.npNeighborCursor < len(m.npNeighbors)-1 {
@@ -1946,6 +2061,12 @@ func (m *Model) openPopular() tea.Cmd {
 	return open()
 }
 
+// openRadio 切换到随心听页：只切换页面并补齐字幕预览，不自动播放。
+func (m *Model) openRadio() tea.Cmd {
+	m.mode = modeRadio
+	return m.ensureRadioSubtitle()
+}
+
 // openRecent 切换到最近播放页：数据来自本地 history，无需联网。
 func (m *Model) openRecent() tea.Cmd {
 	m.mode = modeRecent
@@ -1978,7 +2099,7 @@ func (m *Model) openTaxonomy() tea.Cmd {
 // taxonomyKeys 列出分类页自行处理的按键，避免被全局快捷键抢走。
 func taxonomyKeys(key string) bool {
 	switch key {
-	case "1", "2", "3", "tab", "shift+tab",
+	case "1", "2", "3",
 		"j", "k", "down", "up", "ctrl+n", "ctrl+p",
 		"ctrl+d", "ctrl+u", "pgdown", "pgup",
 		"g", "G", "F", "enter", "esc", "left", "right", "s", "S", "r":
@@ -2062,16 +2183,6 @@ func (m *Model) updateTaxonomyKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.taxOffset = 0
 		}
 		return m, nil
-	case "tab":
-		m.taxKind = (m.taxKind + 1) % 3
-		m.taxCursor = 0
-		m.taxOffset = 0
-		return m, nil
-	case "shift+tab":
-		m.taxKind = (m.taxKind + 2) % 3
-		m.taxCursor = 0
-		m.taxOffset = 0
-		return m, nil
 	case "left":
 		m.taxKind = (m.taxKind + 2) % 3
 		m.taxCursor = 0
@@ -2083,7 +2194,7 @@ func (m *Model) updateTaxonomyKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.taxOffset = 0
 		return m, nil
 	case "s", "S":
-		m.setStatus("分类页用 1/2/3 或 tab 切换分组")
+		m.setStatus("分类页用 1/2/3 或 ←/→ 切换分组，tab 切换顶部标签")
 		return m, nil
 	case "r":
 		m.taxLoaded = false
@@ -2264,7 +2375,7 @@ func (m *Model) updateListKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if !m.client.HasToken() {
-			m.setToast("评分需要先登录（按 8）")
+			m.setToast("评分需要先登录（按 9）")
 			return m, nil
 		}
 		m.openPrompt("rating", fmt.Sprintf("给 %s 评分 (1-5)", api.FormatWorkID(work.ID)))
@@ -2272,7 +2383,7 @@ func (m *Model) updateListKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "l":
 		work, ok := m.currentWork()
 		if !ok || !m.client.HasToken() {
-			m.setToast("设置收听状态需要先登录（按 8）")
+			m.setToast("设置收听状态需要先登录（按 9）")
 			return m, nil
 		}
 		return m, m.cycleProgress(work)
@@ -2335,7 +2446,7 @@ func (m *Model) updateListKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if !m.client.HasToken() {
-				m.setToast("删除评分需要先登录（按 8）")
+				m.setToast("删除评分需要先登录（按 9）")
 				return m, nil
 			}
 			m.openPrompt("delete-review", fmt.Sprintf("删除 %s 的评分？输入 yes 确认", api.FormatWorkID(work.ID)))
@@ -2414,14 +2525,14 @@ func (m *Model) updateDetailKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "f":
 		if !m.client.HasToken() {
-			m.setToast("评分需要先登录（按 8）")
+			m.setToast("评分需要先登录（按 9）")
 			return m, nil
 		}
 		m.openPrompt("rating", fmt.Sprintf("给 %s 评分 (1-5)", api.FormatWorkID(m.detail.ID)))
 		return m, textinput.Blink
 	case "l":
 		if !m.client.HasToken() {
-			m.setToast("设置收听状态需要先登录（按 8）")
+			m.setToast("设置收听状态需要先登录（按 9）")
 			return m, nil
 		}
 		return m, m.cycleProgress(m.detail)
@@ -2445,6 +2556,98 @@ func (m *Model) updateDetailKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	return m, nil
+}
+
+// updateRadioKeys 处理随心听页按键：j/k 选择音轨、enter 开始或播放选中音轨、N 换一部。
+func (m *Model) updateRadioKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	rows := m.radioTrackRows()
+	view := m.radioTrackView()
+	switch msg.String() {
+	case "esc":
+		return m, m.leaveTo(m.tabReturn)
+	case "t":
+		m.cycleRadioTrackFilter(1)
+		return m, m.ensureRadioSubtitle()
+	case "T":
+		m.cycleRadioTrackFilter(-1)
+		return m, m.ensureRadioSubtitle()
+	case "j", "down", "ctrl+n":
+		m.moveRadioCursor(1, rows, view)
+		return m, m.ensureRadioSubtitle()
+	case "k", "up", "ctrl+p":
+		m.moveRadioCursor(-1, rows, view)
+		return m, m.ensureRadioSubtitle()
+	case "ctrl+d", "pgdown":
+		m.moveRadioCursor(rows, rows, view)
+		return m, m.ensureRadioSubtitle()
+	case "ctrl+u", "pgup":
+		m.moveRadioCursor(-rows, rows, view)
+		return m, m.ensureRadioSubtitle()
+	case "N":
+		if m.radio {
+			return m, m.radioPlayNext()
+		}
+		return m, nil
+	case "enter":
+		if m.radioCurrent.ID != 0 && len(m.radioTracks) > 0 {
+			return m, m.playRadioTrackAtCursor()
+		}
+		if m.radio {
+			return m, nil
+		}
+		m.radio = true
+		m.radioAutoPlay = false
+		m.radioCurrent = api.Work{}
+		m.radioTracks = nil
+		m.radioSubtitle = nil
+		m.radioSubtitleKey = ""
+		m.radioSubtitleLoading = false
+		m.setStatus("随心听：正在随机挑选作品…")
+		start := func() tea.Cmd { return m.radioStartCmd() }
+		if cmd := m.gateAPI(start); cmd != nil {
+			return m, cmd
+		}
+		return m, start()
+	default:
+		return m, nil
+	}
+}
+
+// moveRadioCursor 在随心听音轨列表中移动光标并保持可见。
+func (m *Model) moveRadioCursor(delta, rows int, view []api.TrackFile) {
+	if len(view) == 0 {
+		return
+	}
+	cursor := m.radioCursor + delta
+	if cursor < 0 {
+		cursor = 0
+	}
+	if cursor >= len(view) {
+		cursor = len(view) - 1
+	}
+	m.radioCursor = cursor
+	m.radioOffset = clampOffset(cursor, m.radioOffset, rows)
+}
+
+// radioTrackRows 返回随心听页音轨列表可同时显示的行数。
+func (m *Model) radioTrackRows() int {
+	rows := m.bodyHeight() - 3 - m.radioInfoRows()
+	if rows < 1 {
+		rows = 1
+	}
+	return rows
+}
+
+// radioInfoRows 返回随心听页音轨列表上方的信息行数。
+func (m *Model) radioInfoRows() int {
+	if m.radioCurrent.ID == 0 {
+		return 0
+	}
+	rows := 4
+	if len(m.radioCurrent.VaNames()) > 0 || len(m.radioCurrent.Tags) > 0 {
+		rows++
+	}
+	return rows
 }
 
 func (m *Model) updatePlaylistKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -2497,7 +2700,7 @@ func (m *Model) updatePlaylistKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "L":
 		if !m.client.HasToken() {
-			m.setToast("点赞需要先登录（按 8）")
+			m.setToast("点赞需要先登录（按 9）")
 			return m, nil
 		}
 		if playlist, ok := m.currentPlaylist(); ok {
@@ -2509,6 +2712,42 @@ func (m *Model) updatePlaylistKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.loadPlaylistsCmd()
 	}
 	return m, nil
+}
+
+// playRadioTrackAtCursor 播放随心听当前作品中选中的音轨。
+func (m *Model) playRadioTrackAtCursor() tea.Cmd {
+	view := m.radioTrackView()
+	if len(m.radioTracks) == 0 {
+		m.setToast("音轨仍在加载，请稍候")
+		return nil
+	}
+	if m.radioCursor < 0 || m.radioCursor >= len(view) {
+		m.setToast("没有可播放的音轨")
+		return nil
+	}
+	file := view[m.radioCursor]
+	if trackCategoryOf(file) != trackCatAudio || file.URL == "" {
+		m.setToast("该条目不可播放：" + file.Title)
+		return nil
+	}
+	queue := m.queueFromTracks(m.radioCurrent, m.radioTracks)
+	if len(queue) == 0 {
+		m.setToast("没有可播放的音轨")
+		return nil
+	}
+	m.queue = queue
+	idx := 0
+	for i, track := range queue {
+		if track.Path == file.Path && track.Title == file.Title {
+			idx = i
+			break
+		}
+	}
+	start := time.Duration(0)
+	if history, ok := m.loadHistory(m.radioCurrent.ID); ok && history.TrackPath == file.Path && history.PositionMS > 0 {
+		start = time.Duration(history.PositionMS) * time.Millisecond
+	}
+	return m.playQueueAt(idx, start)
 }
 
 func (m *Model) playTrackAtCursor() tea.Cmd {
@@ -3057,9 +3296,14 @@ func (m *Model) runCommand(line string) tea.Cmd {
 			return nil
 		}
 		if m.radio {
+			m.rememberTab(modeRadio)
+			m.mode = modeRadio
 			m.setStatus("随心听已在运行")
 			return nil
 		}
+		m.rememberTab(modeRadio)
+		m.mode = modeRadio
+		m.radioAutoPlay = true
 		m.setStatus("正在启动随心听…")
 		return m.radioStartCmd()
 	case "neighbors", "similar":
@@ -3086,7 +3330,7 @@ func (m *Model) runCommand(line string) tea.Cmd {
 			return nil
 		}
 		if !m.client.HasToken() {
-			m.setToast("标签投票需要先登录（按 8）")
+			m.setToast("标签投票需要先登录（按 9）")
 			return nil
 		}
 		work, ok := m.currentWork()

@@ -57,6 +57,13 @@ type subtitleLoadedMsg struct {
 	err   error
 }
 
+type radioSubtitleLoadedMsg struct {
+	seq   int
+	key   string
+	track *subtitleTrack
+	err   error
+}
+
 type registrationStatusMsg struct {
 	open bool
 	err  error
@@ -198,6 +205,7 @@ type neighborsLoadedMsg struct {
 type radioReadyMsg struct {
 	works []api.Work
 	err   error
+	auto  bool
 }
 
 // loadRecentCmd 从本地 history 读取最近播放，未登录时同样可用。
@@ -253,16 +261,17 @@ func (m *Model) neighborsCmd(workID uint32) tea.Cmd {
 func (m *Model) radioStartCmd() tea.Cmd {
 	client := m.client
 	uuid := m.user.RecommenderUUID
+	auto := m.radioAutoPlay
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if uuid != "" {
 			page, err := client.RecommendForUser(ctx, uuid, "", 1, 20)
 			if err == nil && len(page.Works) > 0 {
-				return radioReadyMsg{works: page.Works}
+				return radioReadyMsg{works: page.Works, auto: auto}
 			}
 			if err != nil && !api.IsUnauthorized(err) {
-				return radioReadyMsg{err: err}
+				return radioReadyMsg{err: err, auto: auto}
 			}
 		}
 		query := api.DefaultWorkQuery()
@@ -270,7 +279,27 @@ func (m *Model) radioStartCmd() tea.Cmd {
 		query.Seed = uint64(time.Now().UnixNano())
 		query.PageSize = 20
 		page, err := client.ListWorks(ctx, query)
-		return radioReadyMsg{works: page.Works, err: err}
+		return radioReadyMsg{works: page.Works, err: err, auto: auto}
+	}
+}
+
+// loadRadioSubtitleCmd 加载随心听页选中音轨的字幕预览。
+func (m *Model) loadRadioSubtitleCmd(key, src string) tea.Cmd {
+	m.radioSubtitleSeq++
+	seq := m.radioSubtitleSeq
+	client := m.client
+	return func() tea.Msg {
+		raw := src
+		if u := subtitleRemoteURL(client.BaseURL(), src); u != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			data, err := client.GetBytes(ctx, u)
+			if err != nil {
+				return radioSubtitleLoadedMsg{seq: seq, key: key, err: err}
+			}
+			raw = string(data)
+		}
+		return radioSubtitleLoadedMsg{seq: seq, key: key, track: parseSubtitle(raw)}
 	}
 }
 

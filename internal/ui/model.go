@@ -31,6 +31,7 @@ const (
 	modeSettings
 	modeHelp
 	modeLogin
+	modeRadio
 )
 
 type listSource int
@@ -122,10 +123,20 @@ type Model struct {
 	repeat   repeatMode
 	shuffle  bool
 
-	radio        bool
-	radioQueue   []api.Work
-	radioIdx     int
-	radioPending bool
+	radio                bool
+	radioQueue           []api.Work
+	radioIdx             int
+	radioPending         bool
+	radioAutoPlay        bool
+	radioCurrent         api.Work
+	radioTracks          []api.TrackFile
+	radioCursor          int
+	radioOffset          int
+	radioFilter          int
+	radioSubtitle        *subtitleTrack
+	radioSubtitleKey     string
+	radioSubtitleSeq     int
+	radioSubtitleLoading bool
 
 	taxKind        int
 	taxTags        []api.Tag
@@ -249,6 +260,7 @@ func New(cfg config.Config, client *api.Client, st *store.Store, p *player.Playe
 	m.taxFilterInput.Prompt = "过滤 "
 	m.commandInput.Prompt = ": "
 	m.trackFilter = -1
+	m.radioFilter = -1
 	m.page = 1
 	m.sortIdx = sortIndex(api.SortCreateDate)
 	m.authEvents = make(chan struct{}, 1)
@@ -692,7 +704,7 @@ func (m *Model) applySort(idx int) tea.Cmd {
 func (m *Model) queueFromTracks(work api.Work, files []api.TrackFile) []player.Track {
 	queue := make([]player.Track, 0, len(files))
 	for i, file := range files {
-		if file.Kind != "" && file.Kind != api.NodeAudio {
+		if !audioFileKind(file) {
 			continue
 		}
 		queue = append(queue, player.Track{
@@ -731,24 +743,60 @@ func attachSubtitles(files []api.TrackFile) {
 	}
 }
 
+// 文件类型以扩展名为准：扩展名缺失时才回退到节点类型。
+var (
+	audioExts    = []string{".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma", ".ape", ".aiff", ".aif", ".mka", ".amr"}
+	subtitleExts = []string{".lrc", ".srt", ".vtt", ".ass", ".ssa", ".sub", ".smi"}
+	imageExts    = []string{".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
+	videoExts    = []string{".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".wmv", ".m4v"}
+	docExts      = []string{".txt", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".md", ".csv", ".json", ".rtf", ".epub"}
+)
+
+// fileExtOf 取文件路径（其次标题）的小写扩展名，没有扩展名时返回空串。
+func fileExtOf(file api.TrackFile) string {
+	for _, name := range []string{file.Path, file.Title} {
+		if ext := strings.ToLower(filepathExt(name)); ext != "" {
+			return ext
+		}
+	}
+	return ""
+}
+
+func extIn(ext string, list []string) bool {
+	for _, item := range list {
+		if item == ext {
+			return true
+		}
+	}
+	return false
+}
+
+// trackCategoryOfExt 按扩展名归类，无法识别时返回 false。
+func trackCategoryOfExt(ext string) (int, bool) {
+	switch {
+	case extIn(ext, audioExts):
+		return trackCatAudio, true
+	case extIn(ext, subtitleExts):
+		return trackCatSubtitle, true
+	case extIn(ext, imageExts):
+		return trackCatImage, true
+	case extIn(ext, docExts):
+		return trackCatDocument, true
+	case extIn(ext, videoExts):
+		return trackCatOther, true
+	}
+	return 0, false
+}
+
 func audioFileKind(file api.TrackFile) bool {
-	return file.Kind == "" || file.Kind == api.NodeAudio
+	return trackCategoryOf(file) == trackCatAudio
 }
 
 func subtitleFileKind(file api.TrackFile) bool {
 	if file.URL == "" {
 		return false
 	}
-	if file.Kind == api.NodeText {
-		return true
-	}
-	lower := strings.ToLower(file.Title)
-	for _, ext := range []string{".vtt", ".srt", ".lrc", ".ass", ".ssa"} {
-		if strings.HasSuffix(lower, ext) {
-			return true
-		}
-	}
-	return false
+	return trackCategoryOf(file) == trackCatSubtitle
 }
 
 func nearestSubtitle(audio api.TrackFile, candidates []api.TrackFile) string {
@@ -812,8 +860,13 @@ func (m *Model) playQueueAt(idx int, start time.Duration) tea.Cmd {
 	m.queueIdx = idx
 	track := m.queue[idx]
 	work, _ := m.currentWork()
-	if work.ID == 0 {
-		work, _ = m.cachedWork(track.WorkID)
+	if work.ID != track.WorkID {
+		work = api.Work{}
+		if m.radioCurrent.ID == track.WorkID {
+			work = m.radioCurrent
+		} else if cached, ok := m.cachedWork(track.WorkID); ok {
+			work = cached
+		}
 	}
 	m.playLabel = api.FormatWorkID(track.WorkID)
 	if title := work.DisplayTitle(); title != "" {
@@ -1154,22 +1207,19 @@ const (
 var trackCatLabels = [trackCatTotal]string{"音频", "字幕", "图片", "文档", "其他"}
 
 func trackCategoryOf(file api.TrackFile) int {
-	if audioFileKind(file) {
-		return trackCatAudio
+	if cat, ok := trackCategoryOfExt(fileExtOf(file)); ok {
+		return cat
 	}
-	if file.Kind == api.NodeImage {
+	switch file.Kind {
+	case api.NodeImage:
 		return trackCatImage
-	}
-	lower := strings.ToLower(file.Title)
-	for _, ext := range []string{".vtt", ".srt", ".lrc", ".ass", ".ssa", ".sub"} {
-		if strings.HasSuffix(lower, ext) {
-			return trackCatSubtitle
-		}
-	}
-	if file.Kind == api.NodeText || file.Kind == api.NodeOther {
+	case api.NodeText, api.NodeOther:
 		return trackCatDocument
+	case api.NodeVideo:
+		return trackCatOther
 	}
-	return trackCatOther
+	// 扩展名与节点类型都缺失时按音频处理，保持旧数据的可播放性。
+	return trackCatAudio
 }
 
 // trackCounts 统计各类文件数量，供分类标签栏展示。
@@ -1186,16 +1236,48 @@ func (m *Model) trackView() []api.TrackFile {
 	if len(m.tracks) == 0 {
 		return nil
 	}
-	if m.trackFilter < 0 || m.trackFilter >= trackCatTotal {
-		return m.tracks
+	return filterTracks(m.tracks, m.trackFilter)
+}
+
+// filterTracks 按分类筛选音轨，filter 为负表示全部。
+func filterTracks(files []api.TrackFile, filter int) []api.TrackFile {
+	if filter < 0 || filter >= trackCatTotal {
+		return files
 	}
-	view := make([]api.TrackFile, 0, len(m.tracks))
-	for _, file := range m.tracks {
-		if trackCategoryOf(file) == m.trackFilter {
+	view := make([]api.TrackFile, 0, len(files))
+	for _, file := range files {
+		if trackCategoryOf(file) == filter {
 			view = append(view, file)
 		}
 	}
 	return view
+}
+
+// radioTrackView 返回随心听当前作品在所选分类下的音轨列表。
+func (m *Model) radioTrackView() []api.TrackFile {
+	return filterTracks(m.radioTracks, m.radioFilter)
+}
+
+// radioTrackCounts 统计随心听当前作品各类音轨数量。
+func (m *Model) radioTrackCounts() [trackCatTotal]int {
+	var counts [trackCatTotal]int
+	for _, file := range m.radioTracks {
+		counts[trackCategoryOf(file)]++
+	}
+	return counts
+}
+
+// cycleRadioTrackFilter 在「全部 + 五类」之间循环切换随心听音轨分类。
+func (m *Model) cycleRadioTrackFilter(delta int) {
+	total := trackCatTotal + 1
+	index := m.radioFilter + 1
+	if index < 0 || index >= total {
+		index = 0
+	}
+	index = (index + delta + total) % total
+	m.radioFilter = index - 1
+	m.radioCursor = 0
+	m.radioOffset = 0
 }
 
 // cycleTrackFilter 在「全部 + 五类」之间循环切换，并把光标与偏移复位。
@@ -1229,18 +1311,100 @@ func shuffleWorks(works []api.Work) []api.Work {
 
 // radioPlayNext 加载随心听队列中的下一部作品并自动播放；候选耗尽时重新抽取。
 func (m *Model) radioPlayNext() tea.Cmd {
+	return m.radioLoadNext(true)
+}
+
+// radioLoadNext 加载队列中的下一部作品；auto 为真时加载完成后立即播放，
+// 否则只展示作品信息与音轨列表，等待用户挑选音轨。
+func (m *Model) radioLoadNext(auto bool) tea.Cmd {
 	if !m.radio {
 		return nil
 	}
+	m.radioAutoPlay = auto
 	if m.radioIdx >= len(m.radioQueue) {
 		return m.radioStartCmd()
 	}
 	work := m.radioQueue[m.radioIdx]
 	m.radioIdx++
+	m.radioCurrent = work
+	m.radioTracks = nil
+	m.radioCursor = 0
+	m.radioOffset = 0
+	m.radioFilter = -1
+	m.radioSubtitle = nil
+	m.radioSubtitleKey = ""
+	m.radioSubtitleLoading = false
 	m.radioPending = true
 	m.loading = true
-	m.setStatus("随心听：正在加载《" + work.DisplayTitle() + "》")
+	if auto {
+		m.setStatus("随心听：正在加载《" + work.DisplayTitle() + "》")
+	} else {
+		m.setStatus("随心听：随机挑选了《" + work.DisplayTitle() + "》，选择音轨后按 enter 播放")
+	}
 	return m.loadDetailCmd(work.ID)
+}
+
+// firstAudioTrackIndex 返回当前分类视图中第一条可播放音频的位置。
+func (m *Model) firstAudioTrackIndex() int {
+	view := m.radioTrackView()
+	for i, file := range view {
+		if audioFileKind(file) && file.URL != "" {
+			return i
+		}
+	}
+	return 0
+}
+
+// radioCursorForTrack 在随心听当前分类视图中定位指定音轨。
+func (m *Model) radioCursorForTrack(path, title string) int {
+	view := m.radioTrackView()
+	for i, file := range view {
+		if file.Path == path && file.Title == title {
+			return i
+		}
+	}
+	return 0
+}
+
+// radioSelectedHasSubtitle 判断随心听页选中的音轨是否带字幕来源。
+func (m *Model) radioSelectedHasSubtitle() bool {
+	view := m.radioTrackView()
+	if m.radioCursor < 0 || m.radioCursor >= len(view) {
+		return false
+	}
+	file := view[m.radioCursor]
+	return audioFileKind(file) && file.Subtitle != ""
+}
+
+// ensureRadioSubtitle 为随心听页选中的音轨加载字幕预览，无字幕时清空。
+func (m *Model) ensureRadioSubtitle() tea.Cmd {
+	view := m.radioTrackView()
+	if m.radioCursor < 0 || m.radioCursor >= len(view) {
+		m.radioSubtitle = nil
+		m.radioSubtitleKey = ""
+		m.radioSubtitleLoading = false
+		return nil
+	}
+	file := view[m.radioCursor]
+	if !audioFileKind(file) || file.Subtitle == "" {
+		m.radioSubtitle = nil
+		m.radioSubtitleKey = ""
+		m.radioSubtitleLoading = false
+		return nil
+	}
+	key := fmt.Sprintf("%d|%s", m.radioCurrent.ID, file.Path)
+	if key == m.radioSubtitleKey {
+		return nil
+	}
+	m.radioSubtitleKey = key
+	if cached, ok := m.subtitles[key]; ok && cached != nil {
+		m.radioSubtitle = cached
+		m.radioSubtitleLoading = false
+		return nil
+	}
+	m.radioSubtitle = nil
+	m.radioSubtitleLoading = true
+	return m.loadRadioSubtitleCmd(key, file.Subtitle)
 }
 
 // radioStop 关闭随心听，不影响当前播放。
@@ -1249,6 +1413,14 @@ func (m *Model) radioStop() {
 	m.radioPending = false
 	m.radioQueue = nil
 	m.radioIdx = 0
+	m.radioCurrent = api.Work{}
+	m.radioTracks = nil
+	m.radioCursor = 0
+	m.radioOffset = 0
+	m.radioAutoPlay = false
+	m.radioSubtitle = nil
+	m.radioSubtitleKey = ""
+	m.radioSubtitleLoading = false
 	m.setStatus("随心听已关闭")
 }
 
