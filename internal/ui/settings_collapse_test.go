@@ -9,7 +9,7 @@ import (
 func TestSettingsCollapseMovesCursorToVisibleRow(t *testing.T) {
 	m := newTestModel(t)
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
-	m.Update(keyMsg("4"))
+	m.Update(keyMsg("7"))
 	rows := m.settingsRows()
 	m.settingCursor = settingRowIndex(t, m, "代理")
 	group := rows[m.settingCursor].group

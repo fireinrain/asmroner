@@ -57,6 +57,11 @@ type subtitleLoadedMsg struct {
 	err   error
 }
 
+type registrationStatusMsg struct {
+	open bool
+	err  error
+}
+
 type loginDoneMsg struct {
 	token      string
 	user       api.User
@@ -176,6 +181,99 @@ func (m *Model) loadWorksCmd(source listSource, page int) tea.Cmd {
 	}
 }
 
+type taxonomyLoadedMsg struct {
+	tags    []api.Tag
+	circles []api.Circle
+	vas     []api.Va
+	err     error
+}
+
+type neighborsLoadedMsg struct {
+	workID uint32
+	seq    uint64
+	works  []api.Work
+	err    error
+}
+
+type radioReadyMsg struct {
+	works []api.Work
+	err   error
+}
+
+// loadRecentCmd 从本地 history 读取最近播放，未登录时同样可用。
+func (m *Model) loadRecentCmd() tea.Cmd {
+	m.seq++
+	seq := m.seq
+	st := m.store
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		works, err := st.PlayedWorks(ctx, 60)
+		return worksLoadedMsg{seq: seq, source: sourceRecent, works: works, err: err}
+	}
+}
+
+// loadTaxonomyCmd 拉取标签 / 社团 / 声优三个分类数据源。
+func (m *Model) loadTaxonomyCmd() tea.Cmd {
+	client := m.client
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		tags, err := client.Tags(ctx)
+		if err != nil {
+			return taxonomyLoadedMsg{err: err}
+		}
+		circles, err := client.Circles(ctx)
+		if err != nil {
+			return taxonomyLoadedMsg{err: err}
+		}
+		vas, err := client.Vas(ctx)
+		if err != nil {
+			return taxonomyLoadedMsg{err: err}
+		}
+		return taxonomyLoadedMsg{tags: tags, circles: circles, vas: vas}
+	}
+}
+
+// neighborsCmd 拉取当前作品的相似推荐，seq 用于丢弃过期结果。
+func (m *Model) neighborsCmd(workID uint32) tea.Cmd {
+	m.npNeighborSeq++
+	seq := m.npNeighborSeq
+	client := m.client
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		page, err := client.ItemNeighbors(ctx, workID, "")
+		return neighborsLoadedMsg{workID: workID, seq: seq, works: page.Works, err: err}
+	}
+}
+
+// radioStartCmd 抽取一批作品作为随心听候选：登录用户优先用个性化推荐，
+// 否则退回随机列表，保证访客也能使用。
+func (m *Model) radioStartCmd() tea.Cmd {
+	client := m.client
+	uuid := m.user.RecommenderUUID
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if uuid != "" {
+			page, err := client.RecommendForUser(ctx, uuid, "", 1, 20)
+			if err == nil && len(page.Works) > 0 {
+				return radioReadyMsg{works: page.Works}
+			}
+			if err != nil && !api.IsUnauthorized(err) {
+				return radioReadyMsg{err: err}
+			}
+		}
+		query := api.DefaultWorkQuery()
+		query.Order = api.SortRandom
+		query.Seed = uint64(time.Now().UnixNano())
+		query.PageSize = 20
+		page, err := client.ListWorks(ctx, query)
+		return radioReadyMsg{works: page.Works, err: err}
+	}
+}
+
 func (m *Model) loadDetailCmd(workID uint32) tea.Cmd {
 	m.seq++
 	seq := m.seq
@@ -290,6 +388,29 @@ func (m *Model) loginCmd(name, password string, background bool) tea.Cmd {
 			return loginDoneMsg{err: err, name: name, background: background}
 		}
 		return loginDoneMsg{token: result.Token, user: result.User, name: name, background: background}
+	}
+}
+
+func (m *Model) registerCmd(name, password string) tea.Cmd {
+	client := m.client
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		result, err := client.Register(ctx, name, password, "")
+		if err != nil {
+			return loginDoneMsg{err: err, name: name}
+		}
+		return loginDoneMsg{token: result.Token, user: result.User, name: name}
+	}
+}
+
+func (m *Model) registrationStatusCmd() tea.Cmd {
+	client := m.client
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		open, err := client.RegistrationStatus(ctx)
+		return registrationStatusMsg{open: open, err: err}
 	}
 }
 
@@ -467,6 +588,45 @@ func vaSourceCmd(m *Model, id, label string) tea.Cmd {
 	m.query.Page = 1
 	m.loading = true
 	return m.loadWorksCmd(sourceVA, 1)
+}
+
+// openTagSource 从分类页跳转到标签作品列表。
+func (m *Model) openTagSource(id uint32, label string) tea.Cmd {
+	run := func() tea.Cmd {
+		m.listReturn = m.tabOrigin()
+		m.mode = modeBrowse
+		return tagSourceCmd(m, id, label)
+	}
+	if cmd := m.gateAPI(run); cmd != nil {
+		return cmd
+	}
+	return run()
+}
+
+// openCircleSource 从分类页跳转到社团作品列表。
+func (m *Model) openCircleSource(id, label string) tea.Cmd {
+	run := func() tea.Cmd {
+		m.listReturn = m.tabOrigin()
+		m.mode = modeBrowse
+		return circleSourceCmd(m, id, label)
+	}
+	if cmd := m.gateAPI(run); cmd != nil {
+		return cmd
+	}
+	return run()
+}
+
+// openVaSource 从分类页跳转到声优作品列表。
+func (m *Model) openVaSource(id, label string) tea.Cmd {
+	run := func() tea.Cmd {
+		m.listReturn = m.tabOrigin()
+		m.mode = modeBrowse
+		return vaSourceCmd(m, id, label)
+	}
+	if cmd := m.gateAPI(run); cmd != nil {
+		return cmd
+	}
+	return run()
 }
 
 func describeErr(err error) string {

@@ -111,3 +111,45 @@ func (s *Store) RecentWorks(ctx context.Context, limit int) ([]api.Work, error) 
 	}
 	return works, nil
 }
+
+// PlayedWorks 按最近播放时间倒序返回作品，数据源是本地 history 表，与登录态无关。
+func (s *Store) PlayedWorks(ctx context.Context, limit int) ([]api.Work, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT h.work_id, COALESCE(w.work_json, ''), h.track_title
+		FROM history h LEFT JOIN works w ON w.id = h.work_id
+		ORDER BY h.updated_at DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("query played works: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	works := make([]api.Work, 0, limit)
+	for rows.Next() {
+		var (
+			id       uint32
+			raw      string
+			trackTit string
+		)
+		if err := rows.Scan(&id, &raw, &trackTit); err != nil {
+			return nil, fmt.Errorf("scan played work: %w", err)
+		}
+		work := api.Work{ID: id}
+		if raw != "" {
+			if err := json.Unmarshal([]byte(raw), &work); err != nil {
+				return nil, fmt.Errorf("decode played work: %w", err)
+			}
+			if work.ID == 0 {
+				work.ID = id
+			}
+		}
+		if work.DisplayTitle() == "" {
+			work.Title = trackTit
+		}
+		works = append(works, work)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate played works: %w", err)
+	}
+	return works, nil
+}

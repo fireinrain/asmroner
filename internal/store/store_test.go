@@ -142,6 +142,33 @@ func TestHistoryRoundTrip(t *testing.T) {
 	}
 }
 
+func TestPlayedWorksOrder(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	if err := st.UpsertWorks(ctx, []api.Work{sampleWork(3001), sampleWork(3002)}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if err := st.SaveHistory(ctx, History{WorkID: 3001, TrackIndex: 0, TrackTitle: "第一轨", PositionMS: 1000}); err != nil {
+		t.Fatalf("save history 3001: %v", err)
+	}
+	if err := st.SaveHistory(ctx, History{WorkID: 3002, TrackIndex: 0, TrackTitle: "第二轨", PositionMS: 2000}); err != nil {
+		t.Fatalf("save history 3002: %v", err)
+	}
+	works, err := st.PlayedWorks(ctx, 10)
+	if err != nil {
+		t.Fatalf("played works: %v", err)
+	}
+	if len(works) != 2 {
+		t.Fatalf("played works len = %d，期望 2", len(works))
+	}
+	if works[0].ID != 3002 {
+		t.Fatalf("最近播放首项 = %d，期望 3002（后播放的排前）", works[0].ID)
+	}
+	if works[0].Title != sampleWork(3002).Title {
+		t.Fatalf("最近播放标题 = %q", works[0].Title)
+	}
+}
+
 func TestPlaylistOperations(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)

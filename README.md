@@ -3,6 +3,7 @@
 基于 [Bubbletea](https://github.com/charmbracelet/bubbletea) + [beep/v2](https://github.com/gopxl/beep) 的 asmr.one 命令行浏览播放器：在终端里搜索、浏览、收听、评分与整理 ASMR 作品，无需打开浏览器。
 
 - 全键盘操作，暗色 / 亮色主题，窄终端自动降级布局
+- 八个标签页：浏览 / 最近播放 / 热门推荐 / 分类检索 / 播放列表 / 我的收藏 / 设置 / 账户
 - 内置播放引擎（MP3 / FLAC / WAV / OGG），支持音量、倍速、精确 seek、断点续播
 - 本地 SQLite 缓存作品元数据、收听记录、播放列表与搜索历史，离线也能翻阅
 - 半块字符渲染封面，按需加载，内存 LRU 缓存
@@ -90,8 +91,11 @@ go install github.com/fireinrain/asmroner/cmd/asmroner@latest
 
 | 键 | 作用 |
 | --- | --- |
-| `1` `2` `3` `4` `5` | 浏览 / 播放列表 / 我的收藏 / 设置 / 账户 |
+| `1` `2` `3` | 浏览 / 最近播放 / 热门推荐 |
+| `4` | 分类检索（标签、社团、声优） |
+| `5` `6` `7` `8` | 播放列表 / 我的收藏 / 设置 / 账户 |
 | `tab` / `shift+tab` | 循环切换标签页 |
+| `R` | 开启 / 关闭随心听（连续播放推荐作品） |
 | `/` | 搜索（输入 RJ/VJ/BJ 编号直接打开详情） |
 | `:` | 命令面板 |
 | `?` | 帮助面板 |
@@ -128,7 +132,8 @@ go install github.com/fireinrain/asmroner/cmd/asmroner@latest
 | 键 | 作用 |
 | --- | --- |
 | `j` `k` | 切换音轨 |
-| `enter` | 播放选中音轨（有断点则从断点继续） |
+| `t` / `T` | 依次切换文件分类（全部→音频→字幕→图片→文档→其他），`T` 反向 |
+| `enter` | 播放选中音轨（有断点则从断点继续；非音频文件仅提示不可播放） |
 | `P` | 整部作品顺序播放 |
 | `c` | 显示 / 隐藏封面 |
 | `esc` / `b` | 返回列表 |
@@ -151,8 +156,22 @@ go install github.com/fireinrain/asmroner/cmd/asmroner@latest
 - 启动时自动校验已有 token；失效则静默重新登录访客，自定义账户则提示重新输入密码
 - 运行中任意请求遇到 `401` 会自动重登并重试原请求，播放中的音轨在恢复后继续播放
 - 在账户页填写自己的用户名与密码（`tab` 切到密码）后 `enter` 登录即可切换到自定义账户
+- 服务端开放注册时，账户页按 `ctrl+r` 可切换到注册模式，填两次密码后 `enter` 注册并自动登录
 - 配置文件只保存 `user_name` 与 `token`（权限 `0600`），密码仅在内存中使用，永不落盘
 - `:logout` 会清空会话并自动回落到访客模式
+
+### 最近播放 / 热门推荐 / 分类检索
+
+| 页面 | 入口 | 说明 |
+| --- | --- | --- |
+| 最近播放 | `2` | 完全基于本地 `history` 表，未登录同样可用，不分页 |
+| 热门推荐 | `3` | 请求 `/api/recommender/popular`，可按关键字过滤 |
+| 分类检索 | `4` | 标签 / 社团 / 声优三组数据本地缓存，`1` `2` `3` 或 `tab` 切换分组，`F` 过滤（`esc` 先清筛选再退出），`enter` 打开对应作品列表 |
+
+### 随心听与相似推荐
+
+- `R` 开启随心听：优先使用登录后的个性化推荐，未登录时回退随机作品；一部播完自动加载下一部，加载失败自动停止
+- 播放页（`v`）底部展示相似推荐（`/api/recommender/item-neighbors`），`j` `k` 选择、`enter` 打开详情，`r` 换一批
 
 ## 命令面板
 
@@ -179,6 +198,8 @@ go install github.com/fireinrain/asmroner/cmd/asmroner@latest
 | `va` | `:va <声优 ID>` | 浏览声优作品 |
 | `popular` | `:popular 耳语` | 热门推荐 |
 | `neighbors` | `:neighbors RJ012345` | 相似作品 |
+| `radio` | `:radio` / `:radio off` | 开启 / 关闭随心听 |
+| `recent` | `:recent` | 打开最近播放 |
 | `vote` | `:vote 12 up` | 标签投票（需登录，`up` / `down`） |
 | `sleep` | `:sleep 30` | 睡眠定时（分钟，最后 10 秒淡出；`:sleep off` 取消） |
 | `login` / `logout` | `:logout` | 登录 / 退出登录 |

@@ -152,8 +152,8 @@ func TestArrowKeysNavigate(t *testing.T) {
 		t.Fatalf("右方向键只翻页，不应切标签，实际 mode = %d", m.mode)
 	}
 	m.Update(tea.KeyMsg{Type: tea.KeyTab})
-	if m.mode != modePlaylists {
-		t.Fatalf("tab 应切到播放列表，实际 mode = %d", m.mode)
+	if m.mode != modeRecent {
+		t.Fatalf("tab 应切到最近播放，实际 mode = %d", m.mode)
 	}
 	m.Update(tea.KeyMsg{Type: tea.KeyShiftTab})
 	if m.mode != modeBrowse {

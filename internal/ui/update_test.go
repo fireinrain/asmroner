@@ -220,8 +220,8 @@ func TestUpdateHelpOverlay(t *testing.T) {
 func TestUpdateTabSwitching(t *testing.T) {
 	m := loadedBrowseModel(t)
 	m.Update(keyMsg("tab"))
-	if m.mode != modePlaylists {
-		t.Fatalf("tab 后 mode = %v，期望播放列表", m.mode)
+	if m.mode != modeRecent {
+		t.Fatalf("tab 后 mode = %v，期望最近播放", m.mode)
 	}
 	m.Update(keyMsg("shift+tab"))
 	if m.mode != modeBrowse {
@@ -232,7 +232,7 @@ func TestUpdateTabSwitching(t *testing.T) {
 func TestUpdateSettingsCursorNavigation(t *testing.T) {
 	m := newTestModel(t)
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
-	m.Update(keyMsg("4"))
+	m.Update(keyMsg("7"))
 	if m.mode != modeSettings {
 		t.Fatalf("mode = %v，期望设置页", m.mode)
 	}
@@ -254,7 +254,7 @@ func TestUpdateSettingsCursorNavigation(t *testing.T) {
 func TestUpdateSettingsThemeArrowCycle(t *testing.T) {
 	m := newTestModel(t)
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
-	m.Update(keyMsg("4"))
+	m.Update(keyMsg("7"))
 	rows := m.settingsRows()
 	themeIdx := -1
 	for i, row := range rows {
@@ -281,7 +281,7 @@ func TestUpdateSettingsThemeArrowCycle(t *testing.T) {
 func TestUpdateSettingsArrowTabsWhenNotOnTheme(t *testing.T) {
 	m := newTestModel(t)
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
-	m.Update(keyMsg("4"))
+	m.Update(keyMsg("7"))
 	m.settingCursor = 0
 	before := m.cfg.Theme
 	m.Update(tea.KeyMsg{Type: tea.KeyRight})
@@ -297,7 +297,7 @@ func TestUpdateSettingsEnterOpensPrompt(t *testing.T) {
 	t.Setenv("ASMRONER_HOME", t.TempDir())
 	m := newTestModel(t)
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
-	m.Update(keyMsg("4"))
+	m.Update(keyMsg("7"))
 	m.settingCursor = settingRowIndex(t, m, "代理")
 	_, cmd := m.Update(keyMsg("enter"))
 	if !m.prompting {
@@ -319,7 +319,7 @@ func TestUpdateSettingsEnterOpensPrompt(t *testing.T) {
 func TestUpdateSettingsToggleShuffle(t *testing.T) {
 	m := newTestModel(t)
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
-	m.Update(keyMsg("4"))
+	m.Update(keyMsg("7"))
 	before := m.shuffle
 	m.settingCursor = settingRowIndex(t, m, "随机播放")
 	m.Update(keyMsg("enter"))
@@ -331,7 +331,7 @@ func TestUpdateSettingsToggleShuffle(t *testing.T) {
 func TestUpdateSettingsReadOnlyRowShowsStatus(t *testing.T) {
 	m := newTestModel(t)
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
-	m.Update(keyMsg("4"))
+	m.Update(keyMsg("7"))
 	m.settingCursor = settingRowIndex(t, m, "API 地址")
 	m.Update(keyMsg("enter"))
 	if m.prompting {
@@ -371,7 +371,7 @@ func TestGateBlocksNetworkUntilProbe(t *testing.T) {
 	m := newTestModel(t)
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
 	m.apiReady = false
-	_, cmd := m.Update(keyMsg("2"))
+	_, cmd := m.Update(keyMsg("5"))
 	if cmd == nil {
 		t.Fatal("连通性未确认时按 2 应先探测")
 	}
@@ -386,7 +386,7 @@ func TestGateBlocksNetworkUntilProbe(t *testing.T) {
 func TestGateAllowsWhenReady(t *testing.T) {
 	m := newTestModel(t)
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
-	_, cmd := m.Update(keyMsg("2"))
+	_, cmd := m.Update(keyMsg("5"))
 	if m.mode != modePlaylists {
 		t.Fatalf("mode = %v，期望直接切到播放列表", m.mode)
 	}
@@ -402,7 +402,7 @@ func TestProbeSuccessReplaysPendingAction(t *testing.T) {
 	m := newTestModel(t)
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
 	m.apiReady = false
-	m.Update(keyMsg("2"))
+	m.Update(keyMsg("5"))
 	cmd := m.handleAPIProbe(apiProbeMsg{seq: m.probeSeq, mirror: "asmr-200"})
 	if !m.apiReady {
 		t.Fatal("探测成功应标记连通")
@@ -422,7 +422,7 @@ func TestProbeFailureKeepsPendingAction(t *testing.T) {
 	m := newTestModel(t)
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
 	m.apiReady = false
-	m.Update(keyMsg("2"))
+	m.Update(keyMsg("5"))
 	seq := m.probeSeq
 	m.handleAPIProbe(apiProbeMsg{seq: seq, err: context.DeadlineExceeded})
 	if m.apiReady {
@@ -443,7 +443,7 @@ func TestStaleProbeResultIgnored(t *testing.T) {
 	m := newTestModel(t)
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
 	m.apiReady = false
-	m.Update(keyMsg("2"))
+	m.Update(keyMsg("5"))
 	if cmd := m.handleAPIProbe(apiProbeMsg{seq: m.probeSeq - 1, err: errors.New("stale")}); cmd != nil {
 		t.Fatal("过期探测结果应被忽略")
 	}
@@ -660,7 +660,7 @@ func TestMouseClickListSelectsWork(t *testing.T) {
 func TestMouseWheelScrollsSettings(t *testing.T) {
 	m := newTestModel(t)
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
-	m.Update(keyMsg("4"))
+	m.Update(keyMsg("7"))
 	m.settingCursor = 0
 	m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown})
 	if m.settingCursor != 1 {
@@ -692,7 +692,7 @@ func TestSettingsDisplayHasGroupHeaders(t *testing.T) {
 func TestSettingsGroupCollapseHidesRows(t *testing.T) {
 	m := newTestModel(t)
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
-	m.Update(keyMsg("4"))
+	m.Update(keyMsg("7"))
 	rows := m.settingsRows()
 	m.settingCursor = settingRowIndex(t, m, "代理")
 	group := rows[m.settingCursor].group
@@ -725,7 +725,7 @@ func TestSettingsGroupCollapseHidesRows(t *testing.T) {
 func TestSettingsNavigationSkipsCollapsedRows(t *testing.T) {
 	m := newTestModel(t)
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
-	m.Update(keyMsg("4"))
+	m.Update(keyMsg("7"))
 	rows := m.settingsRows()
 	m.collapsed["外观"] = true
 	m.settingCursor = settingRowIndex(t, m, "测试连通性")
@@ -759,5 +759,144 @@ func TestDetailArrowKeysPageTracks(t *testing.T) {
 	m.Update(keyMsg("left"))
 	if m.trackCursor != 0 {
 		t.Fatalf("首屏再翻页应停在 0，实际 %d", m.trackCursor)
+	}
+}
+
+func TestTabOrderFollowsUsageFrequency(t *testing.T) {
+	want := []mode{modeBrowse, modeRecent, modePopular, modeTaxonomy, modePlaylists, modeReviews, modeSettings, modeLogin}
+	tabs := appTabs()
+	if len(tabs) != len(want) {
+		t.Fatalf("标签数 = %d，期望 %d", len(tabs), len(want))
+	}
+	for i, tab := range tabs {
+		if tab.mode != want[i] {
+			t.Fatalf("第 %d 个标签 = %v，期望 %v", i+1, tab.mode, want[i])
+		}
+	}
+}
+
+func TestEscReturnsToPreviousTab(t *testing.T) {
+	m := loadedBrowseModel(t)
+	m.Update(keyMsg("7"))
+	if m.mode != modeSettings {
+		t.Fatalf("按 7 应进入设置页，实际 %v", m.mode)
+	}
+	m.Update(keyMsg("esc"))
+	if m.mode != modeBrowse {
+		t.Fatalf("设置页 esc 应回到浏览页，实际 %v", m.mode)
+	}
+
+	m.Update(keyMsg("6"))
+	if m.mode != modeReviews {
+		t.Fatalf("按 6 应进入收藏页，实际 %v", m.mode)
+	}
+	m.Update(keyMsg("7"))
+	m.Update(keyMsg("esc"))
+	if m.mode != modeReviews {
+		t.Fatalf("设置页 esc 应回到收藏页，实际 %v", m.mode)
+	}
+
+	m.Update(keyMsg("8"))
+	if m.mode != modeLogin {
+		t.Fatalf("按 8 应进入账户页，实际 %v", m.mode)
+	}
+	m.Update(keyMsg("esc"))
+	if m.mode != modeReviews {
+		t.Fatalf("账户页 esc 应回到收藏页，实际 %v", m.mode)
+	}
+}
+
+func TestTaxonomyEscReturnsToOriginTab(t *testing.T) {
+	m := loadedBrowseModel(t)
+	m.Update(keyMsg("6"))
+	m.Update(keyMsg("4"))
+	if m.mode != modeTaxonomy {
+		t.Fatalf("按 4 应进入分类页，实际 %v", m.mode)
+	}
+	m.Update(keyMsg("esc"))
+	if m.mode != modeReviews {
+		t.Fatalf("分类页 esc 应回到收藏页，实际 %v", m.mode)
+	}
+}
+
+func TestTaxonomySourceListEscReturnsToTaxonomy(t *testing.T) {
+	m := loadedBrowseModel(t)
+	m.Update(keyMsg("4"))
+	m.openTagSource(12, "舔耳")
+	if m.mode != modeBrowse || m.listSource != sourceTag {
+		t.Fatalf("标签列表 mode = %v source = %v", m.mode, m.listSource)
+	}
+	m.Update(keyMsg("esc"))
+	if m.mode != modeTaxonomy {
+		t.Fatalf("标签列表 esc 应回到分类页，实际 %v", m.mode)
+	}
+	if m.listSource != sourceBrowse {
+		t.Fatalf("esc 后应恢复浏览来源，实际 %v", m.listSource)
+	}
+}
+
+func TestPlaylistWorksEscReturnsToPlaylists(t *testing.T) {
+	m := loadedBrowseModel(t)
+	m.Update(keyMsg("5"))
+	m.playlists = []api.Playlist{{ID: "p1", Name: "睡前合集"}}
+	m.playlistCursor = 0
+	m.Update(keyMsg("enter"))
+	if m.mode != modePlaylistWorks {
+		t.Fatalf("enter 应打开播放列表内容，实际 %v", m.mode)
+	}
+	m.Update(keyMsg("esc"))
+	if m.mode != modePlaylists {
+		t.Fatalf("esc 应回到播放列表页，实际 %v", m.mode)
+	}
+}
+
+func taxonomyModel(t *testing.T) *Model {
+	t.Helper()
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 110, Height: 32})
+	m.mode = modeTaxonomy
+	m.taxLoaded = true
+	m.taxTags = []api.Tag{{ID: 1, Name: "舔耳"}, {ID: 2, Name: "耳语"}}
+	return m
+}
+
+func TestTaxonomyEscClearsFilterBeforeLeaving(t *testing.T) {
+	m := taxonomyModel(t)
+	m.Update(keyMsg("F"))
+	m.Update(keyMsg("舔"))
+	if m.taxFilter != "舔" {
+		t.Fatalf("输入应即时过滤，实际 %q", m.taxFilter)
+	}
+	m.Update(keyMsg("enter"))
+	if m.taxFiltering || m.taxFilter != "舔" {
+		t.Fatalf("enter 应保留过滤并退出输入，filtering = %v filter = %q", m.taxFiltering, m.taxFilter)
+	}
+	m.Update(keyMsg("esc"))
+	if m.mode != modeTaxonomy || m.taxFilter != "" {
+		t.Fatalf("esc 应先清除筛选并留在分类页，实际 mode = %v filter = %q", m.mode, m.taxFilter)
+	}
+	if len(m.taxItems()) != 2 {
+		t.Fatalf("清除后应显示全部条目，实际 %d", len(m.taxItems()))
+	}
+	m.Update(keyMsg("esc"))
+	if m.mode == modeTaxonomy {
+		t.Fatalf("再次 esc 应退出分类页，实际仍为 %v", m.mode)
+	}
+}
+
+func TestTaxonomyFilterEscRestoresPreviousKeyword(t *testing.T) {
+	m := taxonomyModel(t)
+	m.taxFilter = "舔耳"
+	m.Update(keyMsg("F"))
+	m.Update(keyMsg("语"))
+	if m.taxFilter != "舔耳语" {
+		t.Fatalf("编辑时应即时过滤，实际 %q", m.taxFilter)
+	}
+	m.Update(keyMsg("esc"))
+	if m.taxFilter != "舔耳" {
+		t.Fatalf("esc 应恢复进入编辑前的关键词，实际 %q", m.taxFilter)
+	}
+	if m.taxFilterInput.Value() != "舔耳" {
+		t.Fatalf("输入框应恢复为原关键词，实际 %q", m.taxFilterInput.Value())
 	}
 }

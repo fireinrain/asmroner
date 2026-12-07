@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"math/rand/v2"
 	"strings"
 	"time"
 
@@ -20,6 +21,9 @@ type mode int
 
 const (
 	modeBrowse mode = iota
+	modePopular
+	modeRecent
+	modeTaxonomy
 	modePlaylists
 	modePlaylistWorks
 	modeReviews
@@ -41,6 +45,7 @@ const (
 	sourceVA
 	sourcePopular
 	sourceNeighbors
+	sourceRecent
 )
 
 type repeatMode int
@@ -61,9 +66,11 @@ type Model struct {
 	width  int
 	height int
 
-	mode     mode
-	prevMode mode
-	helpOpen bool
+	mode       mode
+	prevMode   mode
+	tabReturn  mode
+	listReturn mode
+	helpOpen   bool
 
 	listSource listSource
 	listTitle  string
@@ -101,6 +108,7 @@ type Model struct {
 	tracks        []api.TrackFile
 	trackCursor   int
 	trackOffset   int
+	trackFilter   int
 	detailLoading bool
 
 	playlists      []api.Playlist
@@ -113,6 +121,29 @@ type Model struct {
 	queueIdx int
 	repeat   repeatMode
 	shuffle  bool
+
+	radio        bool
+	radioQueue   []api.Work
+	radioIdx     int
+	radioPending bool
+
+	taxKind        int
+	taxTags        []api.Tag
+	taxCircles     []api.Circle
+	taxVas         []api.Va
+	taxCursor      int
+	taxOffset      int
+	taxFilter      string
+	taxFilterPrev  string
+	taxFiltering   bool
+	taxFilterInput textinput.Model
+	taxLoaded      bool
+	taxLoading     bool
+
+	npNeighbors      []api.Work
+	npNeighborCursor int
+	npNeighborsFor   uint32
+	npNeighborSeq    uint64
 
 	covers     *coverCache
 	coverOn    bool
@@ -141,8 +172,13 @@ type Model struct {
 	user       api.User
 	loginName  textinput.Model
 	loginPass  textinput.Model
+	loginPass2 textinput.Model
 	loginFocus int
 	loginHint  string
+
+	registering bool
+	regOpen     bool
+	regChecked  bool
 
 	authEvents  chan struct{}
 	authChecked bool
@@ -196,18 +232,23 @@ func New(cfg config.Config, client *api.Client, st *store.Store, p *player.Playe
 		subtitles:         map[string]*subtitleTrack{},
 		searchInput:       newInput("搜索关键词、$tag:…$ 或 RJ 编号"),
 		filterInput:       newInput("输入关键词筛选当前列表，esc 清除"),
+		taxFilterInput:    newInput("输入关键词过滤分类，enter 保留 · esc 取消"),
 		commandInput:      newInput("输入命令，如 sort rating / goto RJ012345 / vol 60"),
 		promptInput:       newInput(""),
 		loginName:         newInput("用户名"),
 		loginPass:         newInput("密码"),
+		loginPass2:        newInput("确认密码"),
 		reviewFilter:      "",
 		showCoverInDetail: true,
 		collapsed:         map[string]bool{},
 	}
 	m.loginPass.EchoMode = textinput.EchoPassword
+	m.loginPass2.EchoMode = textinput.EchoPassword
 	m.searchInput.Prompt = "/ "
 	m.filterInput.Prompt = "筛选 "
+	m.taxFilterInput.Prompt = "过滤 "
 	m.commandInput.Prompt = ": "
+	m.trackFilter = -1
 	m.page = 1
 	m.sortIdx = sortIndex(api.SortCreateDate)
 	m.authEvents = make(chan struct{}, 1)
@@ -621,6 +662,7 @@ func (m *Model) resetList(source listSource, title string) {
 func (m *Model) startSearch(keyword string) tea.Cmd {
 	run := func() tea.Cmd {
 		m.search.Keyword = keyword
+		m.listReturn = modeBrowse
 		m.resetList(sourceSearch, "搜索："+keyword)
 		m.query.Page = 1
 		m.page = 1
@@ -794,6 +836,7 @@ func (m *Model) playQueueAt(idx int, start time.Duration) tea.Cmd {
 		m.playTrackCmd(track, start, prev, m.playSeq),
 		m.prepareSubtitle(track),
 		m.ensurePlayingCoverFor(track.WorkID),
+		m.ensureNeighborsFor(track.WorkID),
 	)
 }
 
@@ -1096,4 +1139,224 @@ func (m *Model) SetConfigProblems(problems []string) {
 
 func (m *Model) ctx() context.Context {
 	return context.Background()
+}
+
+// 音轨分类：详情页按音频 / 字幕 / 图片 / 文档分组展示。
+const (
+	trackCatAudio = iota
+	trackCatSubtitle
+	trackCatImage
+	trackCatDocument
+	trackCatOther
+	trackCatTotal
+)
+
+var trackCatLabels = [trackCatTotal]string{"音频", "字幕", "图片", "文档", "其他"}
+
+func trackCategoryOf(file api.TrackFile) int {
+	if audioFileKind(file) {
+		return trackCatAudio
+	}
+	if file.Kind == api.NodeImage {
+		return trackCatImage
+	}
+	lower := strings.ToLower(file.Title)
+	for _, ext := range []string{".vtt", ".srt", ".lrc", ".ass", ".ssa", ".sub"} {
+		if strings.HasSuffix(lower, ext) {
+			return trackCatSubtitle
+		}
+	}
+	if file.Kind == api.NodeText || file.Kind == api.NodeOther {
+		return trackCatDocument
+	}
+	return trackCatOther
+}
+
+// trackCounts 统计各类文件数量，供分类标签栏展示。
+func (m *Model) trackCounts() [trackCatTotal]int {
+	var counts [trackCatTotal]int
+	for _, file := range m.tracks {
+		counts[trackCategoryOf(file)]++
+	}
+	return counts
+}
+
+// trackView 返回当前分类下可见的文件列表。
+func (m *Model) trackView() []api.TrackFile {
+	if len(m.tracks) == 0 {
+		return nil
+	}
+	if m.trackFilter < 0 || m.trackFilter >= trackCatTotal {
+		return m.tracks
+	}
+	view := make([]api.TrackFile, 0, len(m.tracks))
+	for _, file := range m.tracks {
+		if trackCategoryOf(file) == m.trackFilter {
+			view = append(view, file)
+		}
+	}
+	return view
+}
+
+// cycleTrackFilter 在「全部 + 五类」之间循环切换，并把光标与偏移复位。
+func (m *Model) cycleTrackFilter(delta int) {
+	total := trackCatTotal + 1
+	index := m.trackFilter + 1
+	if index < 0 || index >= total {
+		index = 0
+	}
+	index = (index + delta + total) % total
+	m.trackFilter = index - 1
+	m.trackCursor = 0
+	m.trackOffset = 0
+}
+
+// trackFilterLabel 返回当前分类名称，-1 表示全部。
+func (m *Model) trackFilterLabel() string {
+	if m.trackFilter < 0 || m.trackFilter >= trackCatTotal {
+		return "全部"
+	}
+	return trackCatLabels[m.trackFilter]
+}
+
+// shuffleWorks 打乱候选作品顺序，供随心听使用。
+func shuffleWorks(works []api.Work) []api.Work {
+	out := make([]api.Work, len(works))
+	copy(out, works)
+	rand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
+	return out
+}
+
+// radioPlayNext 加载随心听队列中的下一部作品并自动播放；候选耗尽时重新抽取。
+func (m *Model) radioPlayNext() tea.Cmd {
+	if !m.radio {
+		return nil
+	}
+	if m.radioIdx >= len(m.radioQueue) {
+		return m.radioStartCmd()
+	}
+	work := m.radioQueue[m.radioIdx]
+	m.radioIdx++
+	m.radioPending = true
+	m.loading = true
+	m.setStatus("随心听：正在加载《" + work.DisplayTitle() + "》")
+	return m.loadDetailCmd(work.ID)
+}
+
+// radioStop 关闭随心听，不影响当前播放。
+func (m *Model) radioStop() {
+	m.radio = false
+	m.radioPending = false
+	m.radioQueue = nil
+	m.radioIdx = 0
+	m.setStatus("随心听已关闭")
+}
+
+// ensureNeighborsFor 按作品 ID 拉取相似推荐，已加载过则跳过。
+func (m *Model) ensureNeighborsFor(id uint32) tea.Cmd {
+	if id == 0 {
+		return nil
+	}
+	if m.npNeighborsFor == id && len(m.npNeighbors) > 0 {
+		return nil
+	}
+	m.npNeighbors = nil
+	m.npNeighborCursor = 0
+	return m.neighborsCmd(id)
+}
+
+// taxItem 是分类页统一展示的一行：标签 / 社团 / 声优共用。
+type taxItem struct {
+	id    string
+	name  string
+	count uint64
+}
+
+var taxKindLabels = [3]string{"标签", "社团", "声优"}
+
+// taxItems 返回当前分组经过本地过滤后的条目列表。
+func (m *Model) taxItems() []taxItem {
+	var all []taxItem
+	switch m.taxKind {
+	case 0:
+		for _, tag := range m.taxTags {
+			all = append(all, taxItem{id: fmt.Sprintf("%d", tag.ID), name: tag.DisplayName(m.cfg.Locale), count: tag.Count})
+		}
+	case 1:
+		for _, circle := range m.taxCircles {
+			all = append(all, taxItem{id: circle.ID.String(), name: circle.Name, count: circle.Count})
+		}
+	default:
+		for _, va := range m.taxVas {
+			all = append(all, taxItem{id: va.ID.String(), name: va.Name, count: va.Count})
+		}
+	}
+	query := strings.ToLower(strings.TrimSpace(m.taxFilter))
+	if query == "" {
+		return all
+	}
+	items := make([]taxItem, 0, len(all))
+	for _, item := range all {
+		if fuzzySubsequence(strings.ToLower(item.name+" "+item.id), query) {
+			items = append(items, item)
+		}
+	}
+	return items
+}
+
+// taxRawCount 返回当前分组未经过滤的条目总数。
+func (m *Model) taxRawCount() int {
+	switch m.taxKind {
+	case 0:
+		return len(m.taxTags)
+	case 1:
+		return len(m.taxCircles)
+	default:
+		return len(m.taxVas)
+	}
+}
+
+// clampTaxCursor 在切换分组或过滤后把光标收敛到合法范围。
+func (m *Model) clampTaxCursor() {
+	items := m.taxItems()
+	if m.taxCursor >= len(items) {
+		m.taxCursor = len(items) - 1
+	}
+	if m.taxCursor < 0 {
+		m.taxCursor = 0
+	}
+	m.ensureTaxVisible()
+}
+
+// clearTaxFilter 清空分类页的本地过滤，并把光标移回顶部。
+func (m *Model) clearTaxFilter() {
+	m.taxFilter = ""
+	m.taxFilterPrev = ""
+	m.taxFilterInput.SetValue("")
+	m.taxCursor = 0
+	m.taxOffset = 0
+	m.clampTaxCursor()
+	m.setStatus("已清除分类筛选")
+}
+
+// taxRows 返回分类列表一屏可容纳的行数（预留标题与分类标签行）。
+func (m *Model) taxRows() int {
+	rows := m.bodyHeight() - 5
+	if rows < 1 {
+		rows = 1
+	}
+	return rows
+}
+
+func (m *Model) ensureTaxVisible() {
+	rows := m.taxRows()
+	if m.taxCursor < m.taxOffset {
+		m.taxOffset = m.taxCursor
+	}
+	if m.taxCursor >= m.taxOffset+rows {
+		m.taxOffset = m.taxCursor - rows + 1
+	}
+	if m.taxOffset < 0 {
+		m.taxOffset = 0
+	}
 }

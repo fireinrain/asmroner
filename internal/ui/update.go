@@ -178,7 +178,7 @@ func (m *Model) authGate(err error) (tea.Cmd, bool) {
 
 // networkFailureToast 生成网络失败提示，引导用户进入设置页处理代理。
 func (m *Model) networkFailureToast(prefix string, err error) {
-	m.setToast(prefix + "：" + m.probeFailureHint(err) + "（按 4 打开设置页）")
+	m.setToast(prefix + "：" + m.probeFailureHint(err) + "（按 7 打开设置页）")
 }
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -298,6 +298,70 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.setStatus("字幕格式无法识别，继续播放")
 		}
 		return m, nil
+	case taxonomyLoadedMsg:
+		m.taxLoading = false
+		if msg.err != nil {
+			if m.noteNetworkFailure(msg.err) {
+				m.networkFailureToast("加载分类失败", msg.err)
+			} else {
+				m.setToast("加载分类失败：" + describeErr(msg.err))
+			}
+			return m, nil
+		}
+		m.taxTags = msg.tags
+		m.taxCircles = msg.circles
+		m.taxVas = msg.vas
+		m.taxLoaded = true
+		m.clampTaxCursor()
+		return m, nil
+	case neighborsLoadedMsg:
+		if msg.seq != m.npNeighborSeq {
+			return m, nil
+		}
+		if msg.err != nil {
+			m.npNeighbors = nil
+			return m, nil
+		}
+		m.npNeighbors = msg.works
+		m.npNeighborsFor = msg.workID
+		m.npNeighborCursor = 0
+		return m, nil
+	case radioReadyMsg:
+		if msg.err != nil {
+			m.radio = false
+			if m.noteNetworkFailure(msg.err) {
+				m.networkFailureToast("随心听启动失败", msg.err)
+			} else {
+				m.setToast("随心听启动失败：" + describeErr(msg.err))
+			}
+			return m, nil
+		}
+		candidates := shuffleWorks(msg.works)
+		if len(candidates) == 0 {
+			m.radio = false
+			m.setToast("随心听暂无候选作品")
+			return m, nil
+		}
+		m.radio = true
+		m.radioQueue = candidates
+		m.radioIdx = 0
+		m.setStatus("随心听已开启：随机连续播放")
+		return m, m.radioPlayNext()
+	case registrationStatusMsg:
+		m.regChecked = msg.err == nil
+		m.regOpen = msg.open
+		if msg.err != nil {
+			m.setToast("无法确认注册开关：" + describeErr(msg.err))
+			return m, nil
+		}
+		if !msg.open {
+			m.registering = false
+			m.loginFocus = 0
+			m.blurLoginInputs()
+			m.loginName.Focus()
+			m.loginHint = "服务端未开放注册，请直接登录或使用访客模式"
+		}
+		return m, nil
 	case loginDoneMsg:
 		if !msg.background {
 			m.loading = false
@@ -305,16 +369,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.authPending = false
 			m.user.LoggedIn = false
+			action := "登录失败"
+			if m.registering {
+				action = "注册失败"
+			}
 			if m.noteNetworkFailure(msg.err) {
-				m.networkFailureToast("登录失败", msg.err)
+				m.networkFailureToast(action, msg.err)
 			} else {
-				m.setToast("登录失败：" + describeErr(msg.err))
+				m.setToast(action + "：" + describeErr(msg.err))
 			}
 			if !msg.background {
 				m.mode = modeLogin
 			}
 			return m, nil
 		}
+		m.registering = false
 		m.authPending = false
 		m.guestFailed = false
 		m.client.SetToken(msg.token)
@@ -367,7 +436,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.guest {
 			m.guestFailed = true
 			m.loading = false
-			m.setStatus("访客自动登录失败，可按 5 手动登录，或按 4 检查网络与代理")
+			m.setStatus("访客自动登录失败，可按 8 手动登录，或按 7 检查网络与代理")
 		} else {
 			m.setToast("自动登录失败：" + describeErr(msg.err))
 			m.promptLogin("自动登录失败，请重新输入密码")
@@ -397,6 +466,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.ev.Kind == player.EventEnded {
 			if next := m.nextTrack(); next != nil {
 				return m, tea.Batch(cmd, next)
+			}
+			if m.radio {
+				return m, tea.Batch(cmd, m.radioPlayNext())
 			}
 			m.setStatus("播放结束")
 		}
@@ -507,7 +579,11 @@ func (m *Model) handleDetailLoaded(msg detailLoadedMsg) (tea.Model, tea.Cmd) {
 	m.loading = false
 	m.detailLoading = false
 	if msg.err != nil && msg.work.ID == 0 {
-		if m.noteNetworkFailure(msg.err) {
+		if m.radioPending {
+			m.radioPending = false
+			m.radio = false
+			m.setToast("随心听加载作品失败，已停止")
+		} else if m.noteNetworkFailure(msg.err) {
 			m.networkFailureToast("加载作品失败", msg.err)
 		} else {
 			m.setToast("加载作品失败：" + describeErr(msg.err))
@@ -521,8 +597,13 @@ func (m *Model) handleDetailLoaded(msg detailLoadedMsg) (tea.Model, tea.Cmd) {
 	m.tracks = msg.tracks
 	m.trackCursor = 0
 	m.trackOffset = 0
-	m.prevMode = m.mode
-	m.mode = modeDetail
+	m.trackFilter = -1
+	radioPending := m.radioPending
+	m.radioPending = false
+	if !radioPending {
+		m.prevMode = m.mode
+		m.mode = modeDetail
+	}
 	ctx, cancel := m.storeCtx()
 	err := m.store.UpsertWorks(ctx, []api.Work{msg.work})
 	cancel()
@@ -535,6 +616,14 @@ func (m *Model) handleDetailLoaded(msg detailLoadedMsg) (tea.Model, tea.Cmd) {
 	}
 	attachSubtitles(m.tracks)
 	m.queue = m.queueFromTracks(msg.work, m.tracks)
+	if radioPending {
+		if len(m.queue) == 0 {
+			m.setToast("《" + msg.work.DisplayTitle() + "》没有可播放音轨，跳过")
+			return m, m.radioPlayNext()
+		}
+		m.queueIdx = 0
+		return m, m.playQueueAt(0, 0)
+	}
 	history, hasHistory := m.loadHistory(msg.work.ID)
 	if !m.autoplay && hasHistory && history.PositionMS > 0 {
 		m.setToast("上次播放至 " + formatDuration(time.Duration(history.PositionMS)*time.Millisecond) + "，按 P 从断点继续")
@@ -723,7 +812,7 @@ func (m *Model) promptLogin(hint string) tea.Cmd {
 	if m.mode == modeLogin {
 		return nil
 	}
-	m.authReturn = m.mode
+	m.authReturn = m.tabOrigin()
 	m.mode = modeLogin
 	m.loginFocus = 1
 	m.loginName.SetValue(m.cfg.AccountName())
@@ -745,7 +834,7 @@ func (m *Model) handleAuthExpired() tea.Cmd {
 	if m.cfg.IsGuest() {
 		if m.guestFailed {
 			m.loading = false
-			m.setToast("访客自动登录失败，请按 5 打开账户页手动登录，或按 4 检查网络与代理")
+			m.setToast("访客自动登录失败，请按 8 打开账户页手动登录，或按 7 检查网络与代理")
 			return wait
 		}
 		m.authPending = true
@@ -760,58 +849,136 @@ func (m *Model) handleAuthExpired() tea.Cmd {
 func (m *Model) updateLogin(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
-		m.mode = m.authReturn
+		target := m.authReturn
 		m.authReturn = modeBrowse
 		m.loginHint = ""
-		m.loginName.Blur()
-		m.loginPass.Blur()
-		return m, nil
+		m.blurLoginInputs()
+		return m, m.leaveTo(target)
+	case "ctrl+r":
+		return m, m.toggleRegisterMode()
 	case "tab", "shift+tab", "down", "up":
-		if m.loginFocus == 0 {
-			m.loginFocus = 1
-			m.loginName.Blur()
-			m.loginPass.Focus()
-		} else {
-			m.loginFocus = 0
-			m.loginPass.Blur()
-			m.loginName.Focus()
-		}
+		back := msg.String() == "shift+tab" || msg.String() == "up"
+		m.moveLoginFocus(back)
 		return m, nil
 	case "enter":
-		name := strings.TrimSpace(m.loginName.Value())
-		password := m.loginPass.Value()
-		if name == "" {
-			m.setToast("请输入用户名")
-			return m, nil
-		}
-		if strings.EqualFold(name, config.DefaultAccount) && password == "" {
-			password = api.GuestPassword
-		}
-		if password == "" {
-			m.setToast("请输入密码")
-			return m, nil
-		}
-		login := func() tea.Cmd {
-			m.loading = true
-			return m.loginCmd(name, password, false)
-		}
-		if cmd := m.gateAPI(login); cmd != nil {
-			return m, cmd
-		}
-		return m, login()
+		return m, m.submitLoginForm()
 	}
 	var cmd tea.Cmd
-	if m.loginFocus == 0 {
+	switch m.loginFocus {
+	case 0:
 		m.loginName, cmd = m.loginName.Update(msg)
-	} else {
+	case 1:
 		m.loginPass, cmd = m.loginPass.Update(msg)
+	default:
+		m.loginPass2, cmd = m.loginPass2.Update(msg)
 	}
 	return m, cmd
 }
 
+// blurLoginInputs 清空输入焦点，避免离开账户页后按键继续写入表单。
+func (m *Model) blurLoginInputs() {
+	m.loginName.Blur()
+	m.loginPass.Blur()
+	m.loginPass2.Blur()
+}
+
+// toggleRegisterMode 在登录与注册之间切换：注册需要服务端开放 auth/reg 开关。
+func (m *Model) toggleRegisterMode() tea.Cmd {
+	if m.registering {
+		m.registering = false
+		m.loginFocus = 0
+		m.blurLoginInputs()
+		m.loginName.Focus()
+		m.loginHint = ""
+		return nil
+	}
+	if m.regChecked && !m.regOpen {
+		m.setToast("服务端未开放注册")
+		return nil
+	}
+	m.registering = true
+	m.loginHint = ""
+	m.loginFocus = 0
+	m.blurLoginInputs()
+	m.loginName.Focus()
+	if m.regChecked {
+		return nil
+	}
+	return m.registrationStatusCmd()
+}
+
+// moveLoginFocus 在用户名/密码/确认密码之间循环移动焦点，注册模式才有第三个字段。
+func (m *Model) moveLoginFocus(back bool) {
+	fields := 2
+	if m.registering {
+		fields = 3
+	}
+	if back {
+		m.loginFocus = (m.loginFocus + fields - 1) % fields
+	} else {
+		m.loginFocus = (m.loginFocus + 1) % fields
+	}
+	m.blurLoginInputs()
+	switch m.loginFocus {
+	case 0:
+		m.loginName.Focus()
+	case 1:
+		m.loginPass.Focus()
+	default:
+		m.loginPass2.Focus()
+	}
+}
+
+// submitLoginForm 校验表单并发起登录或注册请求。
+func (m *Model) submitLoginForm() tea.Cmd {
+	name := strings.TrimSpace(m.loginName.Value())
+	password := m.loginPass.Value()
+	if name == "" {
+		m.setToast("请输入用户名")
+		return nil
+	}
+	if m.registering {
+		if len(name) < 3 {
+			m.setToast("用户名至少 3 个字符")
+			return nil
+		}
+		if password == "" {
+			m.setToast("请输入密码")
+			return nil
+		}
+		if password != m.loginPass2.Value() {
+			m.setToast("两次输入的密码不一致")
+			return nil
+		}
+		register := func() tea.Cmd {
+			m.loading = true
+			return m.registerCmd(name, password)
+		}
+		if cmd := m.gateAPI(register); cmd != nil {
+			return cmd
+		}
+		return register()
+	}
+	if strings.EqualFold(name, config.DefaultAccount) && password == "" {
+		password = api.GuestPassword
+	}
+	if password == "" {
+		m.setToast("请输入密码")
+		return nil
+	}
+	login := func() tea.Cmd {
+		m.loading = true
+		return m.loginCmd(name, password, false)
+	}
+	if cmd := m.gateAPI(login); cmd != nil {
+		return cmd
+	}
+	return login()
+}
+
 // updateMouse 处理鼠标事件：滚轮滚动列表、点击选中条目、点击标签切换、点击进度条跳转。
 func (m *Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
-	if m.helpOpen || m.searching || m.commanding || m.prompting || m.filtering {
+	if m.helpOpen || m.searching || m.commanding || m.prompting || m.filtering || m.taxFiltering {
 		return m, nil
 	}
 	if msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown {
@@ -852,6 +1019,10 @@ func (m *Model) scrollBy(delta int) tea.Cmd {
 	case modeSettings:
 		m.moveSetting(delta)
 		return nil
+	case modeTaxonomy:
+		m.taxCursor += delta
+		m.clampTaxCursor()
+		return nil
 	case modePlaylists:
 		cursor := m.playlistCursor + delta
 		if cursor < 0 {
@@ -879,19 +1050,69 @@ func (m *Model) scrollBy(delta int) tea.Cmd {
 	return m.maybeLoadCover()
 }
 
-// tabAtX 根据顶栏点击位置定位标签，用于鼠标切换页面。
-func (m *Model) tabAtX(x int) (mode, bool) {
-	title := lipgloss.NewStyle().Bold(true).Foreground(m.styles.Theme.Accent).Render("♪ asmroner")
-	tabs := []struct {
-		label string
-		mode  mode
-	}{
+type tabEntry struct {
+	label string
+	mode  mode
+}
+
+func appTabs() []tabEntry {
+	return []tabEntry{
 		{"浏览", modeBrowse},
+		{"最近", modeRecent},
+		{"热门", modePopular},
+		{"分类", modeTaxonomy},
 		{"播放列表", modePlaylists},
 		{"收藏", modeReviews},
 		{"设置", modeSettings},
 		{"账户", modeLogin},
 	}
+}
+
+func tabOf(m mode) mode {
+	switch m {
+	case modePlaylistWorks:
+		return modePlaylists
+	case modeDetail:
+		return modeBrowse
+	}
+	return m
+}
+
+func (m *Model) tabOrigin() mode {
+	switch m.mode {
+	case modeDetail:
+		return tabOf(m.prevMode)
+	case modePlaylistWorks:
+		return modePlaylists
+	}
+	return tabOf(m.mode)
+}
+
+func (m *Model) rememberTab(target mode) {
+	if origin := m.tabOrigin(); origin != target {
+		m.tabReturn = origin
+	}
+}
+
+func (m *Model) leaveTo(target mode) tea.Cmd {
+	if target == modeLogin {
+		return m.openLoginPage()
+	}
+	if target == m.mode && target != modeBrowse {
+		target = modeBrowse
+	}
+	m.mode = target
+	if target == modeBrowse && len(m.works) == 0 {
+		m.loading = true
+		return m.loadWorksCmd(m.listSource, m.page)
+	}
+	return nil
+}
+
+// tabAtX 根据顶栏点击位置定位标签，用于鼠标切换页面。
+func (m *Model) tabAtX(x int) (mode, bool) {
+	title := lipgloss.NewStyle().Bold(true).Foreground(m.styles.Theme.Accent).Render("♪ asmroner")
+	tabs := appTabs()
 	cursor := 1 + lipgloss.Width(title) + 1
 	for _, tab := range tabs {
 		w := lipgloss.Width(tab.label) + 2
@@ -903,8 +1124,21 @@ func (m *Model) tabAtX(x int) (mode, bool) {
 	return 0, false
 }
 
+func (m *Model) openSettings() tea.Cmd {
+	m.mode = modeSettings
+	if size, err := m.player.CacheSize(); err == nil {
+		m.cacheBytes = size
+	}
+	return nil
+}
+
 // openMode 切换到鼠标点中的标签页，复用键盘入口以保持行为一致。
 func (m *Model) openMode(target mode) tea.Cmd {
+	if target != modeTaxonomy && m.taxFiltering {
+		m.taxFiltering = false
+		m.taxFilterInput.Blur()
+	}
+	m.rememberTab(target)
 	switch target {
 	case modeBrowse:
 		return m.openBrowse()
@@ -913,13 +1147,15 @@ func (m *Model) openMode(target mode) tea.Cmd {
 	case modeReviews:
 		return m.openReviews()
 	case modeSettings:
-		m.mode = modeSettings
-		if size, err := m.player.CacheSize(); err == nil {
-			m.cacheBytes = size
-		}
-		return nil
+		return m.openSettings()
 	case modeLogin:
 		return m.openLoginPage()
+	case modePopular:
+		return m.openPopular()
+	case modeRecent:
+		return m.openRecent()
+	case modeTaxonomy:
+		return m.openTaxonomy()
 	}
 	return nil
 }
@@ -927,13 +1163,16 @@ func (m *Model) openMode(target mode) tea.Cmd {
 // openLoginPage 打开账户页：用户名预填当前账户（未设置时显示访客名），密码始终留空。
 func (m *Model) openLoginPage() tea.Cmd {
 	if m.mode != modeLogin {
-		m.authReturn = m.mode
+		m.authReturn = m.tabOrigin()
 	}
 	m.mode = modeLogin
 	m.loginFocus = 0
 	m.loginHint = ""
+	m.registering = false
 	m.loginName.SetValue(m.cfg.AccountName())
 	m.loginPass.SetValue("")
+	m.loginPass2.SetValue("")
+	m.blurLoginInputs()
 	m.loginName.Focus()
 	return textinput.Blink
 }
@@ -975,11 +1214,23 @@ func (m *Model) clickBody(x, y int) tea.Cmd {
 		m.playlistCursor = index
 		return nil
 	case modeDetail:
-		index := m.trackOffset + line
-		if index < 0 || index >= len(m.tracks) {
+		index := m.trackOffset + line - 1
+		view := m.trackView()
+		if index < 0 || index >= len(view) {
 			return nil
 		}
 		m.trackCursor = index
+		return nil
+	case modeTaxonomy:
+		index := m.taxOffset + line - 1
+		if m.taxFilter != "" {
+			index--
+		}
+		items := m.taxItems()
+		if index < 0 || index >= len(items) {
+			return nil
+		}
+		m.taxCursor = index
 		return nil
 	}
 	index := m.offset + line/m.rowHeight()
@@ -1036,6 +1287,9 @@ func (m *Model) updateKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.mode == modeSettings && (key == "g" || key == "G") {
 		return m.updateSettingsKeys(msg)
 	}
+	if m.mode == modeTaxonomy && (m.taxFiltering || taxonomyKeys(key)) {
+		return m.updateTaxonomyKeys(msg)
+	}
 	switch key {
 	case "ctrl+c":
 		m.saveCurrentHistory()
@@ -1046,20 +1300,30 @@ func (m *Model) updateKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "?":
 		m.helpOpen = true
 		return m, nil
-	case "1":
-		return m, m.openBrowse()
-	case "2":
-		return m, m.openPlaylists()
-	case "3":
-		return m, m.openReviews()
-	case "4":
-		m.mode = modeSettings
-		if size, err := m.player.CacheSize(); err == nil {
-			m.cacheBytes = size
+	case "R":
+		if m.mode != modePlaylists && m.mode != modeLogin {
+			if m.radio {
+				m.radioStop()
+				return m, nil
+			}
+			return m, m.gateAPI(func() tea.Cmd { return m.radioStartCmd() })
 		}
-		return m, nil
+	case "1":
+		return m, m.openMode(modeBrowse)
+	case "2":
+		return m, m.openMode(modeRecent)
+	case "3":
+		return m, m.openMode(modePopular)
+	case "4":
+		return m, m.openMode(modeTaxonomy)
 	case "5":
-		return m, m.openLoginPage()
+		return m, m.openMode(modePlaylists)
+	case "6":
+		return m, m.openMode(modeReviews)
+	case "7":
+		return m, m.openMode(modeSettings)
+	case "8":
+		return m, m.openMode(modeLogin)
 	case "/":
 		m.searching = true
 		m.searchInput.SetValue("")
@@ -1152,10 +1416,12 @@ func (m *Model) updateKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	switch m.mode {
-	case modeBrowse, modePlaylistWorks, modeReviews, modeDetail:
+	case modeBrowse, modePopular, modeRecent, modePlaylistWorks, modeReviews, modeDetail:
 		return m.updateListKeys(msg)
 	case modePlaylists:
 		return m.updatePlaylistKeys(msg)
+	case modeTaxonomy:
+		return m.updateTaxonomyKeys(msg)
 	case modeSettings:
 		return m.updateSettingsKeys(msg)
 	case modeHelp:
@@ -1183,8 +1449,39 @@ func (m *Model) updateNowPlayingKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc", "v":
 		m.nowPlaying = false
+		if m.radio {
+			m.radioStop()
+		}
 		return m, nil
-	case " ", "enter":
+	case "j":
+		if len(m.npNeighbors) > 0 {
+			if m.npNeighborCursor < len(m.npNeighbors)-1 {
+				m.npNeighborCursor++
+			}
+			return m, nil
+		}
+		m.player.SetVolume(m.player.Volume() - 0.05)
+		return m, nil
+	case "k":
+		if len(m.npNeighbors) > 0 {
+			if m.npNeighborCursor > 0 {
+				m.npNeighborCursor--
+			}
+			return m, nil
+		}
+		m.player.SetVolume(m.player.Volume() + 0.05)
+		return m, nil
+	case "enter":
+		if len(m.npNeighbors) > 0 {
+			work := m.npNeighbors[m.npNeighborCursor]
+			m.nowPlaying = false
+			m.loading = true
+			m.autoplay = false
+			return m, m.loadDetailCmd(work.ID)
+		}
+		m.player.Toggle()
+		return m, nil
+	case " ":
 		m.player.Toggle()
 		return m, nil
 	case "n":
@@ -1400,6 +1697,8 @@ func (m *Model) cycleThemeSetting(delta int) tea.Cmd {
 func (m *Model) updateSettingsKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	rows := m.settingsRows()
 	switch msg.String() {
+	case "esc":
+		return m, m.leaveTo(m.tabReturn)
 	case "j", "down":
 		m.moveSetting(1)
 		return m, nil
@@ -1568,53 +1867,27 @@ func (m *Model) updateSleepTimer() {
 }
 
 func (m *Model) cycleTab(delta int) tea.Cmd {
-	tabs := []mode{modeBrowse, modePlaylists, modeReviews, modeSettings, modeLogin}
+	tabs := appTabs()
 	index := 0
-	current := m.mode
-	if current == modePlaylistWorks {
-		current = modePlaylists
-	}
+	current := m.tabOrigin()
 	for i, tab := range tabs {
-		if tab == current {
+		if tab.mode == current {
 			index = i
 		}
 	}
 	index = (index + delta + len(tabs)) % len(tabs)
-	target := tabs[index]
-	open := func() tea.Cmd {
-		m.mode = target
-		switch target {
-		case modeBrowse:
-			if len(m.works) == 0 {
-				m.loading = true
-				return m.loadWorksCmd(m.listSource, m.page)
-			}
-		case modePlaylists:
-			m.loading = true
-			return m.loadPlaylistsCmd()
-		case modeReviews:
-			m.listSource = sourceReviews
-			m.listTitle = "我的收藏"
-			m.loading = true
-			m.page = 1
-			return m.loadWorksCmd(sourceReviews, 1)
-		case modeLogin:
-			return m.openLoginPage()
-		}
-		return nil
-	}
-	switch target {
-	case modeBrowse, modePlaylists, modeReviews:
-		if cmd := m.gateAPI(open); cmd != nil {
-			return cmd
-		}
-	}
-	return open()
+	return m.openMode(tabs[index].mode)
 }
 
 // openBrowse 切换到浏览页；若 API 连通性未确认则先探测，成功后自动进入。
 func (m *Model) openBrowse() tea.Cmd {
 	open := func() tea.Cmd {
+		switch m.listSource {
+		case sourcePlaylist, sourceReviews, sourcePopular, sourceRecent, sourceNeighbors:
+			m.resetList(sourceBrowse, "最新收录")
+			m.page = 1
+			m.query.Page = 1
+		}
 		m.mode = modeBrowse
 		if len(m.works) == 0 {
 			m.loading = true
@@ -1657,6 +1930,195 @@ func (m *Model) openReviews() tea.Cmd {
 	return open()
 }
 
+// openPopular 切换到热门推荐页；若 API 连通性未确认则先探测。
+func (m *Model) openPopular() tea.Cmd {
+	open := func() tea.Cmd {
+		m.mode = modePopular
+		m.listSource = sourcePopular
+		m.listTitle = "热门推荐"
+		m.loading = true
+		m.page = 1
+		return m.loadWorksCmd(sourcePopular, 1)
+	}
+	if cmd := m.gateAPI(open); cmd != nil {
+		return cmd
+	}
+	return open()
+}
+
+// openRecent 切换到最近播放页：数据来自本地 history，无需联网。
+func (m *Model) openRecent() tea.Cmd {
+	m.mode = modeRecent
+	m.listSource = sourceRecent
+	m.listTitle = "最近播放"
+	m.loading = true
+	m.page = 1
+	return m.loadRecentCmd()
+}
+
+// openTaxonomy 切换到分类页，首次进入时拉取标签/社团/声优数据。
+func (m *Model) openTaxonomy() tea.Cmd {
+	m.mode = modeTaxonomy
+	m.taxCursor = 0
+	m.taxOffset = 0
+	if m.taxLoaded {
+		m.clampTaxCursor()
+		return nil
+	}
+	load := func() tea.Cmd {
+		m.taxLoading = true
+		return m.loadTaxonomyCmd()
+	}
+	if cmd := m.gateAPI(load); cmd != nil {
+		return cmd
+	}
+	return load()
+}
+
+// taxonomyKeys 列出分类页自行处理的按键，避免被全局快捷键抢走。
+func taxonomyKeys(key string) bool {
+	switch key {
+	case "1", "2", "3", "tab", "shift+tab",
+		"j", "k", "down", "up", "ctrl+n", "ctrl+p",
+		"ctrl+d", "ctrl+u", "pgdown", "pgup",
+		"g", "G", "F", "enter", "esc", "left", "right", "s", "S", "r":
+		return true
+	}
+	return false
+}
+
+// updateTaxonomyKeys 处理分类页：分组切换、本地过滤、进入作品列表。
+func (m *Model) updateTaxonomyKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.taxFiltering {
+		switch msg.String() {
+		case "esc":
+			m.taxFiltering = false
+			m.taxFilterInput.Blur()
+			m.taxFilter = m.taxFilterPrev
+			m.taxFilterInput.SetValue(m.taxFilter)
+			m.taxCursor = 0
+			m.clampTaxCursor()
+			return m, nil
+		case "enter":
+			m.taxFiltering = false
+			m.taxFilterInput.Blur()
+			m.taxFilter = strings.TrimSpace(m.taxFilterInput.Value())
+			m.taxCursor = 0
+			m.clampTaxCursor()
+			return m, nil
+		case "up":
+			m.taxCursor--
+			m.clampTaxCursor()
+			return m, nil
+		case "down":
+			m.taxCursor++
+			m.clampTaxCursor()
+			return m, nil
+		}
+		var cmd tea.Cmd
+		m.taxFilterInput, cmd = m.taxFilterInput.Update(msg)
+		m.taxFilter = strings.TrimSpace(m.taxFilterInput.Value())
+		m.taxCursor = 0
+		m.clampTaxCursor()
+		return m, cmd
+	}
+	rows := m.taxRows()
+	switch msg.String() {
+	case "esc":
+		if m.taxFilter != "" {
+			m.clearTaxFilter()
+			return m, nil
+		}
+		return m, m.leaveTo(m.tabReturn)
+	case "j", "down", "ctrl+n":
+		m.taxCursor++
+		m.clampTaxCursor()
+		return m, nil
+	case "k", "up", "ctrl+p":
+		m.taxCursor--
+		m.clampTaxCursor()
+		return m, nil
+	case "ctrl+d", "pgdown":
+		m.taxCursor += rows
+		m.clampTaxCursor()
+		return m, nil
+	case "ctrl+u", "pgup":
+		m.taxCursor -= rows
+		m.clampTaxCursor()
+		return m, nil
+	case "g":
+		m.taxCursor = 0
+		m.taxOffset = 0
+		return m, nil
+	case "G":
+		m.taxCursor = len(m.taxItems()) - 1
+		m.clampTaxCursor()
+		return m, nil
+	case "1", "2", "3":
+		kind := int(msg.String()[0] - '1')
+		if kind != m.taxKind {
+			m.taxKind = kind
+			m.taxCursor = 0
+			m.taxOffset = 0
+		}
+		return m, nil
+	case "tab":
+		m.taxKind = (m.taxKind + 1) % 3
+		m.taxCursor = 0
+		m.taxOffset = 0
+		return m, nil
+	case "shift+tab":
+		m.taxKind = (m.taxKind + 2) % 3
+		m.taxCursor = 0
+		m.taxOffset = 0
+		return m, nil
+	case "left":
+		m.taxKind = (m.taxKind + 2) % 3
+		m.taxCursor = 0
+		m.taxOffset = 0
+		return m, nil
+	case "right":
+		m.taxKind = (m.taxKind + 1) % 3
+		m.taxCursor = 0
+		m.taxOffset = 0
+		return m, nil
+	case "s", "S":
+		m.setStatus("分类页用 1/2/3 或 tab 切换分组")
+		return m, nil
+	case "r":
+		m.taxLoaded = false
+		m.taxLoading = true
+		return m, m.loadTaxonomyCmd()
+	case "F":
+		m.taxFilterPrev = m.taxFilter
+		m.taxFiltering = true
+		m.taxFilterInput.SetValue(m.taxFilter)
+		m.taxFilterInput.CursorEnd()
+		m.taxFilterInput.Focus()
+		return m, textinput.Blink
+	case "enter":
+		items := m.taxItems()
+		if m.taxCursor < 0 || m.taxCursor >= len(items) {
+			return m, nil
+		}
+		item := items[m.taxCursor]
+		switch m.taxKind {
+		case 0:
+			id, err := strconv.ParseUint(item.id, 10, 32)
+			if err != nil {
+				m.setToast("标签编号无效")
+				return m, nil
+			}
+			return m, m.openTagSource(uint32(id), item.name)
+		case 1:
+			return m, m.openCircleSource(item.id, item.name)
+		default:
+			return m, m.openVaSource(item.id, item.name)
+		}
+	}
+	return m, nil
+}
+
 // listNetworkKeys 列出列表页中会立刻发起 API 请求的按键。
 func listNetworkKeys(key string) bool {
 	switch key {
@@ -1670,6 +2132,10 @@ func listNetworkKeys(key string) bool {
 func (m *Model) pageBy(delta int) tea.Cmd {
 	if m.mode == modePlaylists {
 		m.setStatus("播放列表不分页")
+		return nil
+	}
+	if m.listSource == sourceRecent {
+		m.setStatus("最近播放不分页")
 		return nil
 	}
 	if delta > 0 {
@@ -1690,12 +2156,13 @@ func (m *Model) pageBy(delta int) tea.Cmd {
 
 func (m *Model) trackPageBy(delta int) tea.Cmd {
 	page := m.trackRows()
+	view := m.trackView()
 	cursor := m.trackCursor + delta*page
 	if cursor < 0 {
 		cursor = 0
 	}
-	if cursor >= len(m.tracks) {
-		cursor = len(m.tracks) - 1
+	if cursor >= len(view) {
+		cursor = len(view) - 1
 	}
 	if cursor < 0 {
 		cursor = 0
@@ -1707,7 +2174,7 @@ func (m *Model) trackPageBy(delta int) tea.Cmd {
 
 // trackRows 返回详情页音轨面板可同时显示的行数。
 func (m *Model) trackRows() int {
-	rows := m.bodyHeight() - 3
+	rows := m.bodyHeight() - 4
 	if rows < 1 {
 		rows = 1
 	}
@@ -1734,6 +2201,22 @@ func (m *Model) updateListKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.filterInput.SetValue("")
 			m.applyFilter()
 			m.setStatus("已清除筛选")
+			return m, nil
+		}
+		switch m.mode {
+		case modePlaylistWorks:
+			m.mode = modePlaylists
+			return m, nil
+		case modeRecent, modePopular, modeReviews:
+			target := m.tabReturn
+			m.resetList(sourceBrowse, "最新收录")
+			return m, m.leaveTo(target)
+		}
+		if m.listSource != sourceBrowse {
+			target := m.listReturn
+			m.listReturn = modeBrowse
+			m.resetList(sourceBrowse, "最新收录")
+			return m, m.leaveTo(target)
 		}
 		return m, nil
 	case "j", "down", "ctrl+n":
@@ -1781,7 +2264,7 @@ func (m *Model) updateListKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if !m.client.HasToken() {
-			m.setToast("评分需要先登录（按 5）")
+			m.setToast("评分需要先登录（按 8）")
 			return m, nil
 		}
 		m.openPrompt("rating", fmt.Sprintf("给 %s 评分 (1-5)", api.FormatWorkID(work.ID)))
@@ -1789,11 +2272,15 @@ func (m *Model) updateListKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "l":
 		work, ok := m.currentWork()
 		if !ok || !m.client.HasToken() {
-			m.setToast("设置收听状态需要先登录（按 5）")
+			m.setToast("设置收听状态需要先登录（按 8）")
 			return m, nil
 		}
 		return m, m.cycleProgress(work)
 	case "s":
+		if m.listSource == sourceRecent {
+			m.setStatus("最近播放按播放时间排序")
+			return m, nil
+		}
 		return m, m.applySort(m.sortIdx + 1)
 	case "F":
 		m.filtering = true
@@ -1805,6 +2292,10 @@ func (m *Model) updateListKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.openPrompt("jump", "输入编号前缀，如 RJ0123")
 		return m, textinput.Blink
 	case "S":
+		if m.listSource == sourceRecent {
+			m.setStatus("最近播放按播放时间排序")
+			return m, nil
+		}
 		if m.query.Sort == api.SortDesc {
 			m.query.Sort = api.SortAsc
 		} else {
@@ -1844,7 +2335,7 @@ func (m *Model) updateListKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if !m.client.HasToken() {
-				m.setToast("删除评分需要先登录（按 5）")
+				m.setToast("删除评分需要先登录（按 8）")
 				return m, nil
 			}
 			m.openPrompt("delete-review", fmt.Sprintf("删除 %s 的评分？输入 yes 确认", api.FormatWorkID(work.ID)))
@@ -1866,16 +2357,24 @@ func (m *Model) updateDetailKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			})
 		}
 	}
-	rows := m.listRows()
+	rows := m.trackRows()
+	view := m.trackView()
 	switch key {
 	case "esc", "b":
-		m.mode = m.prevMode
-		if m.mode == modeLogin {
-			m.mode = modeBrowse
+		target := m.prevMode
+		if target == modeLogin || target == modeDetail {
+			target = modeBrowse
 		}
+		m.mode = target
+		return m, nil
+	case "t":
+		m.cycleTrackFilter(1)
+		return m, nil
+	case "T":
+		m.cycleTrackFilter(-1)
 		return m, nil
 	case "j", "down", "ctrl+n":
-		if m.trackCursor < len(m.tracks)-1 {
+		if m.trackCursor < len(view)-1 {
 			m.trackCursor++
 			m.trackOffset = clampOffset(m.trackCursor, m.trackOffset, rows)
 		}
@@ -1887,7 +2386,7 @@ func (m *Model) updateDetailKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "ctrl+d", "pgdown":
-		m.trackCursor = minInt(m.trackCursor+rows, len(m.tracks)-1)
+		m.trackCursor = minInt(m.trackCursor+rows, len(view)-1)
 		m.trackOffset = clampOffset(m.trackCursor, m.trackOffset, rows)
 		return m, nil
 	case "ctrl+u", "pgup":
@@ -1915,14 +2414,14 @@ func (m *Model) updateDetailKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "f":
 		if !m.client.HasToken() {
-			m.setToast("评分需要先登录（按 5）")
+			m.setToast("评分需要先登录（按 8）")
 			return m, nil
 		}
 		m.openPrompt("rating", fmt.Sprintf("给 %s 评分 (1-5)", api.FormatWorkID(m.detail.ID)))
 		return m, textinput.Blink
 	case "l":
 		if !m.client.HasToken() {
-			m.setToast("设置收听状态需要先登录（按 5）")
+			m.setToast("设置收听状态需要先登录（按 8）")
 			return m, nil
 		}
 		return m, m.cycleProgress(m.detail)
@@ -1939,8 +2438,8 @@ func (m *Model) updateDetailKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.trackOffset = 0
 		return m, nil
 	case "G":
-		if len(m.tracks) > 0 {
-			m.trackCursor = len(m.tracks) - 1
+		if len(view) > 0 {
+			m.trackCursor = len(view) - 1
 			m.trackOffset = clampOffset(m.trackCursor, m.trackOffset, rows)
 		}
 		return m, nil
@@ -1960,6 +2459,8 @@ func (m *Model) updatePlaylistKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	switch msg.String() {
+	case "esc":
+		return m, m.leaveTo(m.tabReturn)
 	case "j", "down":
 		if m.playlistCursor < len(m.playlists)-1 {
 			m.playlistCursor++
@@ -1996,7 +2497,7 @@ func (m *Model) updatePlaylistKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "L":
 		if !m.client.HasToken() {
-			m.setToast("点赞需要先登录（按 5）")
+			m.setToast("点赞需要先登录（按 8）")
 			return m, nil
 		}
 		if playlist, ok := m.currentPlaylist(); ok {
@@ -2011,11 +2512,12 @@ func (m *Model) updatePlaylistKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) playTrackAtCursor() tea.Cmd {
-	if m.trackCursor < 0 || m.trackCursor >= len(m.tracks) {
+	view := m.trackView()
+	if m.trackCursor < 0 || m.trackCursor >= len(view) {
 		return nil
 	}
-	file := m.tracks[m.trackCursor]
-	if file.URL == "" {
+	file := view[m.trackCursor]
+	if trackCategoryOf(file) != trackCatAudio || file.URL == "" {
 		m.setToast("该条目不可播放：" + file.Title)
 		return nil
 	}
@@ -2228,6 +2730,11 @@ func (m *Model) refreshCurrent() tea.Cmd {
 			m.cacheBytes = size
 		}
 		return nil
+	case modeTaxonomy:
+		m.loading = false
+		m.taxLoaded = false
+		m.taxLoading = true
+		return m.loadTaxonomyCmd()
 	}
 	m.loading = true
 	return m.loadWorksCmd(m.listSource, m.page)
@@ -2243,6 +2750,7 @@ var networkCommands = map[string]bool{
 	"va":        true,
 	"popular":   true,
 	"neighbors": true,
+	"radio":     true,
 	"similar":   true,
 	"vote":      true,
 }
@@ -2499,12 +3007,16 @@ func (m *Model) runCommand(line string) tea.Cmd {
 			m.setToast("标签 ID 无效")
 			return nil
 		}
+		m.listReturn = m.tabOrigin()
+		m.mode = modeBrowse
 		return tagSourceCmd(m, uint32(id), rest)
 	case "circle":
 		if rest == "" {
 			m.setToast("用法：circle <社团 ID>")
 			return nil
 		}
+		m.listReturn = m.tabOrigin()
+		m.mode = modeBrowse
 		m.circleID = rest
 		m.resetList(sourceCircle, "社团："+rest)
 		m.loading = true
@@ -2514,21 +3026,50 @@ func (m *Model) runCommand(line string) tea.Cmd {
 			m.setToast("用法：va <声优 ID>")
 			return nil
 		}
+		m.listReturn = m.tabOrigin()
+		m.mode = modeBrowse
 		m.vaID = rest
 		m.resetList(sourceVA, "声优："+rest)
 		m.loading = true
 		return m.loadWorksCmd(sourceVA, 1)
 	case "popular":
+		m.rememberTab(modePopular)
 		m.search.Keyword = rest
 		m.resetList(sourcePopular, "热门推荐")
+		m.mode = modePopular
 		m.loading = true
 		return m.loadWorksCmd(sourcePopular, 1)
+	case "recent", "history":
+		if rest != "" {
+			m.setToast("用法：recent")
+			return nil
+		}
+		m.rememberTab(modeRecent)
+		m.mode = modeRecent
+		return m.openRecent()
+	case "radio":
+		if strings.EqualFold(rest, "off") || strings.EqualFold(rest, "stop") {
+			m.radioStop()
+			return nil
+		}
+		if rest != "" {
+			m.setToast("用法：radio | radio off")
+			return nil
+		}
+		if m.radio {
+			m.setStatus("随心听已在运行")
+			return nil
+		}
+		m.setStatus("正在启动随心听…")
+		return m.radioStartCmd()
 	case "neighbors", "similar":
 		id, err := api.ParseWorkID(rest)
 		if err != nil {
 			m.setToast("作品编号无效：" + rest)
 			return nil
 		}
+		m.listReturn = m.tabOrigin()
+		m.mode = modeBrowse
 		m.neighborID = id
 		m.resetList(sourceNeighbors, "相似作品："+api.FormatWorkID(id))
 		m.loading = true
@@ -2545,7 +3086,7 @@ func (m *Model) runCommand(line string) tea.Cmd {
 			return nil
 		}
 		if !m.client.HasToken() {
-			m.setToast("标签投票需要先登录（按 5）")
+			m.setToast("标签投票需要先登录（按 8）")
 			return nil
 		}
 		work, ok := m.currentWork()

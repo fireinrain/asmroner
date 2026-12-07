@@ -207,7 +207,7 @@ func TestProgressBarWidth(t *testing.T) {
 func TestViewRenderSettingsInteractive(t *testing.T) {
 	m := newTestModel(t)
 	m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
-	m.Update(keyMsg("4"))
+	m.Update(keyMsg("7"))
 	m.settingCursor = 2
 	view := m.View()
 	lines := strings.Split(view, "\n")
