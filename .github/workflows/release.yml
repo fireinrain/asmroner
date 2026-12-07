@@ -12,17 +12,19 @@ permissions:
 jobs:
   build:
     name: build ${{ matrix.goos }}/${{ matrix.goarch }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { goos: linux, goarch: amd64, ext: "" }
-          - { goos: linux, goarch: arm64, ext: "" }
-          - { goos: darwin, goarch: amd64, ext: "" }
-          - { goos: darwin, goarch: arm64, ext: "" }
-          - { goos: windows, goarch: amd64, ext: ".exe" }
-          - { goos: windows, goarch: arm64, ext: ".exe" }
+          - { goos: linux, goarch: amd64, ext: "", runner: ubuntu-latest }
+          # Linux 播放依赖 ALSA，必须开启 CGO 链接 libasound；
+          # arm64 直接在 GitHub 原生 arm64 runner 上编译，避免在 amd64 上交叉编译时找不到 arm64 版 libasound。
+          - { goos: linux, goarch: arm64, ext: "", runner: ubuntu-24.04-arm }
+          - { goos: darwin, goarch: amd64, ext: "", runner: ubuntu-latest }
+          - { goos: darwin, goarch: arm64, ext: "", runner: ubuntu-latest }
+          - { goos: windows, goarch: amd64, ext: ".exe", runner: ubuntu-latest }
+          - { goos: windows, goarch: arm64, ext: ".exe", runner: ubuntu-latest }
     steps:
       - uses: actions/checkout@v4
 
@@ -37,9 +39,6 @@ jobs:
           set -eu
           sudo apt-get update
           sudo apt-get install -y libasound2-dev
-          if [ "${{ matrix.goarch }}" = "arm64" ]; then
-            sudo apt-get install -y gcc-aarch64-linux-gnu
-          fi
 
       - name: 解析版本号
         run: |
@@ -58,14 +57,10 @@ jobs:
           set -eu
           mkdir -p dist
           cgo=0
-          cc=""
           if [ "${{ matrix.goos }}" = "linux" ]; then
             cgo=1
-            if [ "${{ matrix.goarch }}" = "arm64" ]; then
-              cc="aarch64-linux-gnu-gcc"
-            fi
           fi
-          CGO_ENABLED=$cgo CC=$cc go build -trimpath \
+          CGO_ENABLED=$cgo go build -trimpath \
             -ldflags "-s -w -X github.com/fireinrain/asmroner/internal/selfupdate.Version=${VERSION}" \
             -o "dist/asmroner${{ matrix.ext }}" ./cmd/asmroner
 
