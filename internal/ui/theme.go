@@ -144,6 +144,81 @@ var themes = map[string]Theme{
 		SelectBg:    lipgloss.Color("#073642"),
 		HeaderBg:    lipgloss.Color("#002B36"),
 	},
+	"rosepine": {
+		Name:        "rosepine",
+		Label:       "玫瑰松林",
+		Accent:      lipgloss.Color("#C4A7E7"),
+		AccentDim:   lipgloss.Color("#9CCFD8"),
+		Muted:       lipgloss.Color("#6E6A86"),
+		Text:        lipgloss.Color("#E0DEF4"),
+		Success:     lipgloss.Color("#9CCFD8"),
+		Warning:     lipgloss.Color("#F6C177"),
+		Danger:      lipgloss.Color("#EB6F92"),
+		Border:      lipgloss.Color("#403D52"),
+		BorderFocus: lipgloss.Color("#C4A7E7"),
+		SelectBg:    lipgloss.Color("#26233A"),
+		HeaderBg:    lipgloss.Color("#1F1D2E"),
+	},
+	"everforest": {
+		Name:        "everforest",
+		Label:       "常青林",
+		Accent:      lipgloss.Color("#A7C080"),
+		AccentDim:   lipgloss.Color("#83C092"),
+		Muted:       lipgloss.Color("#859289"),
+		Text:        lipgloss.Color("#D3C6AA"),
+		Success:     lipgloss.Color("#A7C080"),
+		Warning:     lipgloss.Color("#DBBC7F"),
+		Danger:      lipgloss.Color("#E67E80"),
+		Border:      lipgloss.Color("#475258"),
+		BorderFocus: lipgloss.Color("#A7C080"),
+		SelectBg:    lipgloss.Color("#3D484D"),
+		HeaderBg:    lipgloss.Color("#232A2E"),
+	},
+	"kanagawa": {
+		Name:        "kanagawa",
+		Label:       "神奈川浪",
+		Accent:      lipgloss.Color("#957FB8"),
+		AccentDim:   lipgloss.Color("#7E9CD8"),
+		Muted:       lipgloss.Color("#727169"),
+		Text:        lipgloss.Color("#DCD7BA"),
+		Success:     lipgloss.Color("#98BB6C"),
+		Warning:     lipgloss.Color("#C0A36E"),
+		Danger:      lipgloss.Color("#E46876"),
+		Border:      lipgloss.Color("#363646"),
+		BorderFocus: lipgloss.Color("#957FB8"),
+		SelectBg:    lipgloss.Color("#2A2A37"),
+		HeaderBg:    lipgloss.Color("#1F1F28"),
+	},
+	"onedark": {
+		Name:        "onedark",
+		Label:       "午夜原子",
+		Accent:      lipgloss.Color("#61AFEF"),
+		AccentDim:   lipgloss.Color("#56B6C2"),
+		Muted:       lipgloss.Color("#5C6370"),
+		Text:        lipgloss.Color("#ABB2BF"),
+		Success:     lipgloss.Color("#98C379"),
+		Warning:     lipgloss.Color("#E5C07B"),
+		Danger:      lipgloss.Color("#E06C75"),
+		Border:      lipgloss.Color("#3E4451"),
+		BorderFocus: lipgloss.Color("#61AFEF"),
+		SelectBg:    lipgloss.Color("#3E4451"),
+		HeaderBg:    lipgloss.Color("#21252B"),
+	},
+	"synthwave": {
+		Name:        "synthwave",
+		Label:       "霓虹赛博",
+		Accent:      lipgloss.Color("#FF7EDB"),
+		AccentDim:   lipgloss.Color("#36F9F6"),
+		Muted:       lipgloss.Color("#848BBD"),
+		Text:        lipgloss.Color("#F0EFF1"),
+		Success:     lipgloss.Color("#72F1B8"),
+		Warning:     lipgloss.Color("#FEDE5D"),
+		Danger:      lipgloss.Color("#FF8B39"),
+		Border:      lipgloss.Color("#495495"),
+		BorderFocus: lipgloss.Color("#FF7EDB"),
+		SelectBg:    lipgloss.Color("#34294F"),
+		HeaderBg:    lipgloss.Color("#1E1B2C"),
+	},
 }
 
 // ThemeNames 返回按字母序排列的主题名，用于设置页循环切换与命令补全。
@@ -157,7 +232,7 @@ func ThemeNames() []string {
 }
 
 // themeOrder 是设置页与 theme 命令循环切换时使用的展示顺序。
-var themeOrder = []string{"dark", "light", "nord", "dracula", "gruvbox", "tokyo", "catppuccin", "solarized"}
+var themeOrder = []string{"dark", "light", "nord", "dracula", "gruvbox", "tokyo", "catppuccin", "solarized", "rosepine", "everforest", "kanagawa", "onedark", "synthwave"}
 
 // NextTheme 在展示顺序中前后移动 delta 步，返回目标主题名。
 func NextTheme(current string, delta int) string {

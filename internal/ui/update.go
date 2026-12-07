@@ -483,6 +483,68 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.setStatus(msg.message)
 		return m, m.refreshCurrent()
+	case workInPlaylistsMsg:
+		if msg.seq != m.pickSeq || msg.workID != m.pickTarget.ID {
+			return m, nil
+		}
+		if msg.err != nil {
+			if cmd, handled := m.authGate(msg.err); handled {
+				return m, cmd
+			}
+			if m.noteNetworkFailure(msg.err) {
+				m.networkFailureToast("查询播放列表状态失败", msg.err)
+			}
+			return m, nil
+		}
+		m.pickMembers = msg.members
+		return m, nil
+	case defaultPlaylistMsg:
+		if cmd, handled := m.authGate(msg.err); handled {
+			return m, cmd
+		}
+		m.loading = false
+		if errors.Is(msg.err, errNoDefaultPlaylist) {
+			if work, ok := m.addTargetWork(); ok {
+				m.setStatus("未设置默认播放列表，请手动选择一个")
+				return m, m.openPlaylistPicker(work)
+			}
+			return m, nil
+		}
+		if msg.err != nil {
+			if m.noteNetworkFailure(msg.err) {
+				m.networkFailureToast("加入播放列表失败", msg.err)
+			} else {
+				m.setToast("加入播放列表失败：" + describeErr(msg.err))
+			}
+			return m, nil
+		}
+		ctx, cancel := m.storeCtx()
+		err := m.store.AddPlaylistWork(ctx, msg.playlist.ID, msg.workID)
+		cancel()
+		m.storeFailed("写入本地播放列表", err)
+		m.setStatus("已加入「" + msg.playlist.Name + "」")
+		return m, nil
+	case playlistAddMsg:
+		if cmd, handled := m.authGate(msg.err); handled {
+			return m, cmd
+		}
+		m.loading = false
+		if msg.err != nil {
+			if m.noteNetworkFailure(msg.err) {
+				m.networkFailureToast("加入播放列表失败", msg.err)
+			} else {
+				m.setToast("加入播放列表失败：" + describeErr(msg.err))
+			}
+			return m, nil
+		}
+		ctx, cancel := m.storeCtx()
+		if msg.created {
+			m.storeFailed("写入本地播放列表", m.store.CreatePlaylist(ctx, msg.playlistID, msg.playlistName, "", msg.playlistID))
+		}
+		m.storeFailed("写入本地播放列表", m.store.AddPlaylistWork(ctx, msg.playlistID, msg.workID))
+		cancel()
+		m.setStatus("已加入「" + msg.playlistName + "」")
+		return m, m.loadPlaylistsCmd()
 	case selfUpdateMsg:
 		return m, m.handleSelfUpdate(msg)
 	case playStartedMsg:
@@ -819,36 +881,61 @@ func (m *Model) updatePromptInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) updatePicker(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	rows := m.pickerRows()
 	switch msg.String() {
 	case "esc", "q":
 		m.picking = false
+		m.pickMembers = nil
+		m.pickTarget = api.Work{}
 		return m, nil
 	case "j", "down":
 		if m.pickCursor < len(m.playlists)-1 {
 			m.pickCursor++
+			m.pickOffset = clampOffset(m.pickCursor, m.pickOffset, rows)
 		}
+		return m, nil
 	case "k", "up":
 		if m.pickCursor > 0 {
 			m.pickCursor--
+			m.pickOffset = clampOffset(m.pickCursor, m.pickOffset, rows)
 		}
+		return m, nil
+	case "c":
+		if m.pickTarget.ID == 0 {
+			m.setToast("没有选中作品")
+			return m, nil
+		}
+		m.picking = false
+		m.pickMembers = nil
+		m.openPrompt("pick-create", "新播放列表名称（创建后自动加入该作品）")
+		return m, textinput.Blink
 	case "enter":
 		if len(m.playlists) == 0 {
 			m.picking = false
-			m.setToast("没有可用的播放列表，按 c 创建")
+			m.setToast("还没有播放列表，重新按 a 后按 c 可新建")
 			return m, nil
+		}
+		if m.pickCursor >= len(m.playlists) {
+			m.pickCursor = len(m.playlists) - 1
 		}
 		playlist := m.playlists[m.pickCursor]
-		work, ok := m.currentWork()
-		m.picking = false
-		if !ok {
+		work := m.pickTarget
+		if work.ID == 0 {
+			m.picking = false
 			return m, nil
 		}
-		ctx, cancel := m.storeCtx()
-		err := m.store.AddPlaylistWork(ctx, playlist.ID, work.ID)
-		cancel()
-		m.storeFailed("写入本地播放列表", err)
+		if m.pickMembers[playlist.ID] {
+			m.picking = false
+			m.pickMembers = nil
+			m.pickTarget = api.Work{}
+			m.setStatus("已在「" + playlist.Name + "」中")
+			return m, nil
+		}
+		m.picking = false
+		m.pickMembers = nil
+		m.pickTarget = api.Work{}
 		m.loading = true
-		return m, m.addToPlaylistCmd(playlist.ID, work.ID)
+		return m, m.addToPlaylistCmd(playlist.ID, playlist.Name, work.ID)
 	}
 	return m, nil
 }
@@ -1601,6 +1688,8 @@ func (m *Model) updateNowPlayingKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "n":
 		return m, m.nextTrack()
+	case "a", "A", "ctrl+a":
+		return m, m.playlistKey(msg.String())
 	case "p":
 		return m, m.prevTrack()
 	case "left":
@@ -2233,7 +2322,7 @@ func (m *Model) updateTaxonomyKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // listNetworkKeys 列出列表页中会立刻发起 API 请求的按键。
 func listNetworkKeys(key string) bool {
 	switch key {
-	case "enter", "P", "a", "s", "S", "l", "x", "ctrl+left", "ctrl+right":
+	case "enter", "P", "a", "A", "ctrl+a", "s", "S", "l", "x", "ctrl+left", "ctrl+right":
 		return true
 	}
 	return false
@@ -2358,17 +2447,8 @@ func (m *Model) updateListKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.loading = true
 		m.autoplay = true
 		return m, m.loadDetailCmd(work.ID)
-	case "a":
-		if len(m.playlists) == 0 {
-			m.loading = true
-			cmd := m.loadPlaylistsCmd()
-			m.picking = true
-			m.pickCursor = 0
-			return m, cmd
-		}
-		m.picking = true
-		m.pickCursor = 0
-		return m, nil
+	case "a", "A", "ctrl+a":
+		return m, m.playlistKey(key)
 	case "f":
 		work, ok := m.currentWork()
 		if !ok {
@@ -2392,6 +2472,14 @@ func (m *Model) updateListKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.setStatus("最近播放按播放时间排序")
 			return m, nil
 		}
+		if m.listSource == sourceReviews {
+			m.setStatus("收藏列表按加入时间倒序")
+			return m, nil
+		}
+		if m.listSource == sourcePlaylist {
+			m.setStatus("播放列表按加入时间倒序")
+			return m, nil
+		}
 		return m, m.applySort(m.sortIdx + 1)
 	case "F":
 		m.filtering = true
@@ -2405,6 +2493,14 @@ func (m *Model) updateListKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "S":
 		if m.listSource == sourceRecent {
 			m.setStatus("最近播放按播放时间排序")
+			return m, nil
+		}
+		if m.listSource == sourceReviews {
+			m.setStatus("收藏列表按加入时间倒序")
+			return m, nil
+		}
+		if m.listSource == sourcePlaylist {
+			m.setStatus("播放列表按加入时间倒序")
 			return m, nil
 		}
 		if m.query.Sort == api.SortDesc {
@@ -2460,7 +2556,7 @@ func (m *Model) updateDetailKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 	if !m.apiReady {
 		switch key {
-		case "a", "l":
+		case "a", "A", "ctrl+a", "l":
 			pending := msg
 			return m, m.gateAPI(func() tea.Cmd {
 				_, cmd := m.Update(pending)
@@ -2513,16 +2609,8 @@ func (m *Model) updateDetailKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m, m.playQueueAt(0, 0)
-	case "a":
-		if len(m.playlists) == 0 {
-			m.loading = true
-			m.picking = true
-			m.pickCursor = 0
-			return m, m.loadPlaylistsCmd()
-		}
-		m.picking = true
-		m.pickCursor = 0
-		return m, nil
+	case "a", "A", "ctrl+a":
+		return m, m.playlistKey(key)
 	case "f":
 		if !m.client.HasToken() {
 			m.setToast("评分需要先登录（按 9）")
@@ -2583,6 +2671,8 @@ func (m *Model) updateRadioKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+u", "pgup":
 		m.moveRadioCursor(-rows, rows, view)
 		return m, m.ensureRadioSubtitle()
+	case "a", "A", "ctrl+a":
+		return m, m.playlistKey(msg.String())
 	case "N":
 		if m.radio {
 			return m, m.radioPlayNext()
@@ -2805,6 +2895,7 @@ func (m *Model) openPrompt(action, placeholder string) {
 // promptNetworkActions 列出提交后会立刻发起 API 请求的输入框动作。
 var promptNetworkActions = map[string]bool{
 	"rating":          true,
+	"pick-create":     true,
 	"create-playlist": true,
 	"delete-playlist": true,
 	"delete-review":   true,
@@ -2844,6 +2935,19 @@ func (m *Model) applyPrompt(action, value string) tea.Cmd {
 		m.setStatus(fmt.Sprintf("已给 %s 评分 %d 星", api.FormatWorkID(work.ID), rating))
 		m.loading = true
 		return m.updateReviewCmd(work.ID, &rating8, nil, nil)
+	case "pick-create":
+		work := m.pickTarget
+		m.pickTarget = api.Work{}
+		if value == "" {
+			m.setToast("名称不能为空")
+			return nil
+		}
+		if work.ID == 0 {
+			m.setToast("没有选中作品")
+			return nil
+		}
+		m.loading = true
+		return m.createPlaylistWithWorkCmd(value, work.ID)
 	case "create-playlist":
 		if value == "" {
 			m.setToast("名称不能为空")
@@ -2956,6 +3060,10 @@ func (m *Model) applyPrompt(action, value string) tea.Cmd {
 }
 
 func (m *Model) refreshCurrent() tea.Cmd {
+	if m.nowPlaying {
+		m.loading = false
+		return nil
+	}
 	switch m.mode {
 	case modeDetail:
 		m.loading = true
@@ -2963,6 +3071,9 @@ func (m *Model) refreshCurrent() tea.Cmd {
 	case modePlaylists:
 		m.loading = true
 		return m.loadPlaylistsCmd()
+	case modeRadio:
+		m.loading = false
+		return nil
 	case modeSettings:
 		m.loading = false
 		if size, err := m.player.CacheSize(); err == nil {

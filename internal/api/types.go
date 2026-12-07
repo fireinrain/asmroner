@@ -197,6 +197,27 @@ func (p Pagination) HasNext() bool {
 	return int(p.CurrentPage) < p.TotalPages()
 }
 
+func (p *Pagination) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		CurrentPage *uint32 `json:"currentPage"`
+		Page        *uint32 `json:"page"`
+		PageSize    uint32  `json:"pageSize"`
+		TotalCount  uint64  `json:"totalCount"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	p.CurrentPage = 0
+	if raw.CurrentPage != nil {
+		p.CurrentPage = *raw.CurrentPage
+	} else if raw.Page != nil {
+		p.CurrentPage = *raw.Page
+	}
+	p.PageSize = raw.PageSize
+	p.TotalCount = raw.TotalCount
+	return nil
+}
+
 type WorkPage struct {
 	Works      []Work     `json:"works"`
 	Pagination Pagination `json:"pagination"`

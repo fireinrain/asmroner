@@ -2,7 +2,7 @@
 
 基于 [Bubbletea](https://github.com/charmbracelet/bubbletea) + [beep/v2](https://github.com/gopxl/beep) 的 asmr.one 命令行浏览播放器：在终端里搜索、浏览、收听、评分与整理 ASMR 作品，无需打开浏览器。
 
-- 全键盘操作，暗色 / 亮色主题，窄终端自动降级布局
+- 全键盘操作，13 套主题配色可随时切换，窄终端自动降级布局
 - 八个标签页：浏览 / 最近播放 / 热门推荐 / 分类检索 / 播放列表 / 我的收藏 / 设置 / 账户
 - 内置播放引擎（MP3 / FLAC / WAV / OGG），支持音量、倍速、精确 seek、断点续播
 - 本地 SQLite 缓存作品元数据、收听记录、播放列表与搜索历史，离线也能翻阅
@@ -78,7 +78,7 @@ go install github.com/fireinrain/asmroner/cmd/asmroner@latest
 | 参数 | 说明 |
 | --- | --- |
 | `--mirror <名称或地址>` | 镜像：`asmr-200`（默认）/ `asmr-one` / `asmr-100` / `asmr-300`，也可传完整 API 地址 |
-| `--theme dark\|light` | 启动时覆盖主题 |
+| `--theme <主题>` | 启动时覆盖主题，可选值见「主题配色」 |
 | `--no-cover` | 关闭封面渲染 |
 | `--cache-dir <目录>` | 覆盖音频缓存目录 |
 | `--no-tui` | 不进入 TUI，输出配置、登录状态与连通性探测结果 |
@@ -192,6 +192,26 @@ RJ 号、标题、评分、社团、销量、时长、发售日、声优与标�
 - 在随心听页播放当前作品的音轨不会关闭随心听；在随心听播放页按 `esc` 返回会回到当前作品的音轨列表（不会关闭随心听）；在其他页面点播别的作品会自动关闭随心听
 - 播放页（`v`）底部展示相似推荐（`/api/recommender/item-neighbors`），`j` `k` 选择、`enter` 打开详情，`r` 换一批
 
+## 主题配色
+
+内置 13 套配色，在设置页的主题行按 `←` `→` 可实时预览，也可用 `:theme <主题>` 或 `--theme <主题>` 切换；选中后会写入 `config.toml`，下次启动仍生效。
+
+| 主题 | 名称 | 风格 |
+| --- | --- | --- |
+| `dark` | 暗夜紫 | 默认，深色底 + 紫色徺彩 |
+| `light` | 晨雾白 | 亮底高对比，适合白天环境 |
+| `nord` | 北境蓝 | 冷色蓝青，寒冷宁静 |
+| `dracula` | 德古拉 | 魔幻紫 + 亮粉红 |
+| `gruvbox` | 暖沙棕 | 暖黄横调，看久不累 |
+| `tokyo` | 东京夜 | 夜景微光感 |
+| `catppuccin` | 猫猫浅紫 | 柔和低饱和 |
+| `solarized` | 日光青 | 经典低对比青灰 |
+| `rosepine` | 玫瑰松林 | 暗紫底 + 玫瑰紫与海水青 |
+| `everforest` | 常青林 | 林间绿调，温柔自然 |
+| `kanagawa` | 神奈川浪 | 和风墨色，海浪蓝与藤紫 |
+| `onedark` | 午夜原子 | Atom One Dark 经典配色 |
+| `synthwave` | 霓虹赛博 | 霓虹紫 + 沙滩青的高徺彩 |
+
 ## 命令面板
 
 `:命令 参数`，常用命令：
@@ -205,7 +225,7 @@ RJ 号、标题、评分、社团、销量、时长、发售日、声优与标�
 | `filter` / `search` | `:filter 耳语 $tag:舔耳$` | 搜索，支持命名空间语法 |
 | `vol` | `:vol 60` | 音量 0–100 |
 | `speed` | `:speed 1.5` | 倍速 0.5–2.0 |
-| `theme` | `:theme light` | 切换主题 |
+| `theme` | `:theme rosepine` | 切换主题，不带参数时提示当前主题与全部可选值 |
 | `mirror` | `:mirror asmr-one` | 切换镜像（也可传完整 API 地址），立即重建客户端 |
 | `proxy` | `:proxy http://127.0.0.1:7890` | 设置代理，`:proxy off` 关闭 |
 | `cover` | `:cover off` | 开关封面 |

@@ -102,6 +102,10 @@ type Model struct {
 	promptAction      string
 	picking           bool
 	pickCursor        int
+	pickOffset        int
+	pickTarget        api.Work
+	pickMembers       map[string]bool
+	pickSeq           int
 	autoplay          bool
 	showCoverInDetail bool
 
@@ -471,6 +475,97 @@ func (m *Model) currentWork() (api.Work, bool) {
 	return api.Work{}, false
 }
 
+// addTargetWork 返回当前页面收藏动作的目标作品。
+func (m *Model) addTargetWork() (api.Work, bool) {
+	if m.nowPlaying {
+		if id := m.npWork(m.player.Snapshot()); id != 0 {
+			return api.Work{ID: id}, true
+		}
+		return api.Work{}, false
+	}
+	if m.mode == modeDetail && m.detail.ID != 0 {
+		return m.detail, true
+	}
+	if m.mode == modeRadio && m.radioCurrent.ID != 0 {
+		return m.radioCurrent, true
+	}
+	return m.currentWork()
+}
+
+// pickerRows 返回收藏面板可同时展示的播放列表行数。
+func (m *Model) pickerRows() int {
+	rows := m.bodyHeight() - 3
+	if rows < 1 {
+		rows = 1
+	}
+	return rows
+}
+
+// openPlaylistPicker 打开收藏面板，同时异步查询该作品已在哪些播放列表里。
+func (m *Model) openPlaylistPicker(work api.Work) tea.Cmd {
+	m.picking = true
+	m.pickCursor = 0
+	m.pickOffset = 0
+	m.pickTarget = work
+	m.pickMembers = map[string]bool{}
+	cmds := []tea.Cmd{m.checkWorkInPlaylistsCmd(work.ID)}
+	if len(m.playlists) == 0 {
+		m.loading = true
+		cmds = append(cmds, m.loadPlaylistsCmd())
+	}
+	return tea.Batch(cmds...)
+}
+
+// addToDefaultPlaylist 把作品直接加入账户的默认播放列表，
+// 未设置默认列表时退化为手动选择面板。
+func (m *Model) addToDefaultPlaylist(work api.Work) tea.Cmd {
+	m.loading = true
+	m.setStatus("正在加入默认播放列表 " + api.FormatWorkID(work.ID) + "…")
+	return m.favoriteDefaultCmd(work)
+}
+
+// markWantToListen 通过 review 接口把作品标记为「想听」，与播放列表收藏是两件事。
+func (m *Model) markWantToListen(work api.Work) tea.Cmd {
+	if work.Progress != nil && *work.Progress == api.ProgressMarked {
+		m.setStatus(api.FormatWorkID(work.ID) + " 已标记为「想听」")
+		return nil
+	}
+	marked := api.ProgressMarked
+	m.patchWorks(work.ID, func(w *api.Work) {
+		p := marked
+		w.Progress = &p
+	})
+	if m.detail.ID == work.ID {
+		p := marked
+		m.detail.Progress = &p
+	}
+	m.loading = true
+	return m.markProgressCmd(work.ID, marked)
+}
+
+// playlistKey 处理作品相关快捷键：a 加入默认播放列表，A 标记想听，ctrl+a 手动选择列表。
+func (m *Model) playlistKey(key string) tea.Cmd {
+	work, ok := m.addTargetWork()
+	if !ok {
+		m.setToast("没有选中作品")
+		return nil
+	}
+	if cmd := m.gateAPI(func() tea.Cmd { return m.playlistKey(key) }); cmd != nil {
+		return cmd
+	}
+	if !m.client.HasToken() {
+		m.setToast("该操作需要先登录（按 9）")
+		return nil
+	}
+	switch key {
+	case "A":
+		return m.markWantToListen(work)
+	case "ctrl+a":
+		return m.openPlaylistPicker(work)
+	}
+	return m.addToDefaultPlaylist(work)
+}
+
 func (m *Model) currentPlaylist() (api.Playlist, bool) {
 	if m.playlistCursor >= 0 && m.playlistCursor < len(m.playlists) {
 		return m.playlists[m.playlistCursor], true
@@ -612,15 +707,48 @@ func (m *Model) coverMaxCells() (int, int) {
 	switch m.mode {
 	case modeDetail:
 		if m.width >= 90 && m.showCoverInDetail {
-			return 44, 16
+			return m.detailCoverWidth(), m.coverHeightBudget(26, 15)
 		}
 		return 34, 12
 	default:
 		if m.width >= 90 && m.coverOn {
-			return 40, 14
+			return 40, m.coverHeightBudget(26, 12)
 		}
 		return 34, 12
 	}
+}
+
+// detailCoverWidth 返回详情页右侧信息栏宽度，宽屏时给封面留出更大画幅。
+func (m *Model) detailCoverWidth() int {
+	if m.width >= 120 {
+		return 52
+	}
+	return 46
+}
+
+// coverHeightBudget 把侧栏里除文字外剩余的纵向空间尽量交给封面，
+// 在不挤压信息行的前提下提高封面的像素密度。
+func (m *Model) coverHeightBudget(maxRows, reserved int) int {
+	rows := m.bodyHeight() - 3 - reserved
+	if rows < 8 {
+		rows = 8
+	}
+	if rows > maxRows {
+		rows = maxRows
+	}
+	return rows
+}
+
+// npCoverMaxCells 返回播放页封面可用的最大单元格宽高。
+func (m *Model) npCoverMaxCells() (int, int) {
+	maxW := 42
+	if m.width < 90 {
+		if inner := m.width - 2; inner < maxW {
+			maxW = inner
+		}
+		return maxW, 12
+	}
+	return maxW, m.coverHeightBudget(30, 9)
 }
 
 func (m *Model) refreshCover() {
@@ -934,13 +1062,7 @@ func (m *Model) ensurePlayingCoverFor(id uint32) tea.Cmd {
 	if id == 0 || !m.coverOn {
 		return nil
 	}
-	maxW, maxH := 42, 18
-	if m.width < 90 {
-		if inner := m.width - 2; inner < maxW {
-			maxW = inner
-		}
-		maxH = 12
-	}
+	maxW, maxH := m.npCoverMaxCells()
 	if img, ok := m.covers.Get(id); ok {
 		w, h := coverFitCells(img, maxW, maxH)
 		if m.npCoverID == id && m.npCoverW == w && m.npCoverH == h && len(m.npCoverLines) > 0 {
@@ -979,7 +1101,7 @@ func (m *Model) rememberThumb(workID uint32, img image.Image) {
 	if len(m.thumbs) > 512 {
 		m.thumbs = map[uint32][]string{}
 	}
-	m.thumbs[workID] = renderHalfBlocks(img, thumbCellsW, thumbCellsH)
+	m.thumbs[workID] = renderThumb(img, thumbCellsW, thumbCellsH)
 }
 
 // ensureListCovers 逐个补齐当前可见作品的封面，用节流方式避免一次性发起大量请求。

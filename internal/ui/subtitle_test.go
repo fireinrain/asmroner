@@ -6,6 +6,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"github.com/fireinrain/asmroner/internal/api"
 )
@@ -177,5 +178,48 @@ func TestNowPlayingArrowKeys(t *testing.T) {
 	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	if m.nowPlaying {
 		t.Fatal("esc 应退出播放页")
+	}
+}
+
+func TestSubtitleCueLinesEnlargesCurrentCue(t *testing.T) {
+	m := newTestModel(t)
+	m.subtitle = &subtitleTrack{cues: []subtitleCue{
+		{Start: 0, End: 3 * time.Second, Text: "前一句"},
+		{Start: 3 * time.Second, End: 8 * time.Second, Text: "正在播放的句子"},
+		{Start: 8 * time.Second, End: 12 * time.Second, Text: "下一句"},
+	}}
+	lines := m.subtitleCueLines(9, 40, 4*time.Second)
+	if len(lines) != 4 {
+		t.Fatalf("字幕行数 = %d，期望 4", len(lines))
+	}
+	idx := -1
+	for i, line := range lines {
+		if strings.Contains(line, "♪") {
+			idx = i
+		}
+	}
+	if idx <= 0 || idx >= len(lines)-1 {
+		t.Fatalf("当前字幕行位置异常：%d", idx)
+	}
+	if lines[idx-1] != "" {
+		t.Fatalf("当前字幕上方应留一行空白：%q", lines[idx-1])
+	}
+	if idx+1 < len(lines) && lines[idx+1] == "" {
+		t.Fatal("当前字幕下方不应留白，避免滚动时画面跳动")
+	}
+	if w := lipgloss.Width(lines[idx]); w != 40 {
+		t.Fatalf("当前字幕横幅宽度 = %d，期望 40", w)
+	}
+	if strings.Contains(lines[idx], "正在播放的句子") {
+		t.Fatal("当前字幕应拉开字符间距放大展示")
+	}
+}
+
+func TestSpreadCueTextWidens(t *testing.T) {
+	if got := spreadCueText("あいうえお"); got != "あい うえ お" {
+		t.Fatalf("spreadCueText = %q", got)
+	}
+	if got := spreadCueText("  单 "); got != "单" {
+		t.Fatalf("spreadCueText 应去掉首尾空白：%q", got)
 	}
 }

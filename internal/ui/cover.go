@@ -84,6 +84,35 @@ func coverFitCells(img image.Image, maxW, maxH int) (int, int) {
 	return maxW, cellsH
 }
 
+// renderThumb 在保持宽高比的前提下渲染缩略图，并居中到固定画布，
+// 避免正方形封面被横向拉伸，在低像素密度下产生明显的马赛克色块。
+func renderThumb(img image.Image, maxW, maxH int) []string {
+	if img == nil || maxW < 1 || maxH < 1 {
+		return nil
+	}
+	w, h := coverFitCells(img, maxW, maxH)
+	if w < 1 || h < 1 {
+		return nil
+	}
+	rendered := renderHalfBlocks(img, w, h)
+	padX := maxW - w
+	left := padX / 2
+	right := padX - left
+	padY := maxH - h
+	top := padY / 2
+	out := make([]string, 0, maxH)
+	for i := 0; i < top; i++ {
+		out = append(out, strings.Repeat(" ", maxW))
+	}
+	for _, line := range rendered {
+		out = append(out, strings.Repeat(" ", left)+line+strings.Repeat(" ", right))
+	}
+	for len(out) < maxH {
+		out = append(out, strings.Repeat(" ", maxW))
+	}
+	return out
+}
+
 func renderHalfBlocks(img image.Image, cellsW, cellsH int) []string {
 	if img == nil || cellsW <= 0 || cellsH <= 0 {
 		return nil

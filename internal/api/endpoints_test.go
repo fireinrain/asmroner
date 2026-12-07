@@ -290,3 +290,42 @@ func TestHTTPClientStreamsSlowBody(t *testing.T) {
 		t.Fatalf("读取 %d 字节，期望 20", len(data))
 	}
 }
+
+func TestPlaylistWorksParsesPageKey(t *testing.T) {
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/playlist/get-playlist-works" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"works":[{"id":1}],"pagination":{"page":2,"pageSize":24,"totalCount":100}}`))
+	})
+	result, err := client.PlaylistWorks(context.Background(), "pl-1", 2, 24)
+	if err != nil {
+		t.Fatalf("PlaylistWorks: %v", err)
+	}
+	if len(result.Works) != 1 || result.Works[0].ID != 1 {
+		t.Fatalf("works = %+v", result.Works)
+	}
+	if result.Pagination.CurrentPage != 2 {
+		t.Fatalf("currentPage = %d, want 2", result.Pagination.CurrentPage)
+	}
+	if !result.Pagination.HasNext() {
+		t.Fatal("应存在下一页")
+	}
+}
+
+func TestReviewsRequestsNewestFirst(t *testing.T) {
+	var query url.Values
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/review" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		query = r.URL.Query()
+		_, _ = w.Write([]byte(`{"works":[],"pagination":{"currentPage":1,"pageSize":24,"totalCount":0}}`))
+	})
+	if _, err := client.Reviews(context.Background(), 1, 24, ""); err != nil {
+		t.Fatalf("Reviews: %v", err)
+	}
+	if query.Get("order") != "updated_at" || query.Get("sort") != "desc" {
+		t.Fatalf("order=%q sort=%q，期望按加入时间倒序", query.Get("order"), query.Get("sort"))
+	}
+}

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"net/url"
@@ -102,6 +103,29 @@ type playerEventMsg struct {
 }
 
 type tickMsg struct{}
+
+var errNoDefaultPlaylist = errors.New("当前账户没有默认收藏夹")
+
+type workInPlaylistsMsg struct {
+	seq     int
+	workID  uint32
+	members map[string]bool
+	err     error
+}
+
+type defaultPlaylistMsg struct {
+	playlist api.Playlist
+	workID   uint32
+	err      error
+}
+
+type playlistAddMsg struct {
+	playlistID   string
+	playlistName string
+	workID       uint32
+	created      bool
+	err          error
+}
 
 type actionDoneMsg struct {
 	message string
@@ -497,15 +521,80 @@ func (m *Model) updateReviewCmd(workID uint32, rating *uint8, text *string, prog
 	}
 }
 
-func (m *Model) addToPlaylistCmd(playlistID string, workID uint32) tea.Cmd {
+func (m *Model) addToPlaylistCmd(playlistID, playlistName string, workID uint32) tea.Cmd {
 	client := m.client
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if err := client.AddPlaylistWorks(ctx, playlistID, []uint32{workID}); err != nil {
+			return playlistAddMsg{playlistID: playlistID, playlistName: playlistName, workID: workID, err: err}
+		}
+		return playlistAddMsg{playlistID: playlistID, playlistName: playlistName, workID: workID}
+	}
+}
+
+// checkWorkInPlaylistsCmd 查询作品已加入哪些播放列表，用于在收藏面板标注 ✓。
+func (m *Model) checkWorkInPlaylistsCmd(workID uint32) tea.Cmd {
+	m.pickSeq++
+	seq := m.pickSeq
+	client := m.client
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		page, err := client.WorkExistStatus(ctx, workID, 1, 50)
+		members := make(map[string]bool, len(page.Playlists))
+		for _, p := range page.Playlists {
+			members[p.ID] = true
+		}
+		return workInPlaylistsMsg{seq: seq, workID: workID, members: members, err: err}
+	}
+}
+
+// favoriteDefaultCmd 把作品加入默认播放列表。
+func (m *Model) favoriteDefaultCmd(work api.Work) tea.Cmd {
+	client := m.client
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		playlist, err := client.DefaultMarkTargetPlaylist(ctx)
+		if err != nil {
+			return defaultPlaylistMsg{workID: work.ID, err: err}
+		}
+		if playlist.ID == "" {
+			return defaultPlaylistMsg{workID: work.ID, err: errNoDefaultPlaylist}
+		}
+		if err := client.AddPlaylistWorks(ctx, playlist.ID, []uint32{work.ID}); err != nil {
+			return defaultPlaylistMsg{playlist: playlist, workID: work.ID, err: err}
+		}
+		return defaultPlaylistMsg{playlist: playlist, workID: work.ID}
+	}
+}
+
+// markProgressCmd 通过 review 接口设置收听状态（想听/在听/听过…）。
+func (m *Model) markProgressCmd(workID uint32, progress api.Progress) tea.Cmd {
+	client := m.client
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		p := progress
+		if err := client.UpdateReview(ctx, api.ReviewUpdate{WorkID: workID, Progress: &p}); err != nil {
 			return actionDoneMsg{err: err}
 		}
-		return actionDoneMsg{message: "已加入播放列表"}
+		return actionDoneMsg{message: "已标记「" + progress.Label() + "」"}
+	}
+}
+
+// createPlaylistWithWorkCmd 新建播放列表并直接放入作品，避免"先建后加"两步操作。
+func (m *Model) createPlaylistWithWorkCmd(name string, workID uint32) tea.Cmd {
+	client := m.client
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		id, err := client.CreatePlaylist(ctx, name, "", 0, []uint32{workID})
+		if err != nil {
+			return playlistAddMsg{workID: workID, err: err}
+		}
+		return playlistAddMsg{playlistID: id, playlistName: name, workID: workID, created: true}
 	}
 }
 

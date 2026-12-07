@@ -650,7 +650,7 @@ func (m *Model) previewPanel(width, height int, snap player.Snapshot) string {
 	if work.UserRating != nil && *work.UserRating > 0 {
 		lines = append(lines, m.styles.Star.Render(fmt.Sprintf("我的评分 %d★", *work.UserRating)))
 	}
-	lines = append(lines, "", m.styles.Muted.Render("enter 详情 · P 播放 · a 收藏"))
+	lines = append(lines, "", m.styles.Muted.Render("enter 详情 · P 播放 · a 加入列表 · A 想听"))
 	for len(lines) < height-3 {
 		lines = append(lines, "")
 	}
@@ -660,7 +660,7 @@ func (m *Model) previewPanel(width, height int, snap player.Snapshot) string {
 func (m *Model) detailView(height int, snap player.Snapshot) string {
 	rightW := 0
 	if m.width >= 90 && m.showCoverInDetail {
-		rightW = 46
+		rightW = m.detailCoverWidth()
 	}
 	leftW := m.width - rightW
 	trackPanel := m.trackPanel(leftW, height, snap)
@@ -843,7 +843,7 @@ func (m *Model) detailPanel(width, height int, snap player.Snapshot) string {
 		lines = append(lines, strings.Join(badges, " "))
 	}
 	lines = append(lines, "")
-	lines = append(lines, m.styles.Muted.Render("enter 播放 · P 全部 · f 评分 · l 状态 · a 收藏"))
+	lines = append(lines, m.styles.Muted.Render("enter 播放 · P 全部 · a 加入列表 · A 想听 · f 评分 · l 状态"))
 	lines = append(lines, m.styles.Muted.Render("esc 返回 · ←/→ 5s · [/] 30s · +/- 音量 · </> 倍速"))
 	for len(lines) < height-3 {
 		lines = append(lines, "")
@@ -974,7 +974,7 @@ func (m *Model) nowPlayingLyricPanel(width, height int, snap player.Snapshot) st
 	return m.panel("字幕 · esc 返回", strings.Join(lines, "\n"), width, height, true)
 }
 
-// subtitleCueLines 以当前时间为中心滚动显示字幕，当前句高亮。
+// subtitleCueLines 以当前时间为中心滚动显示字幕，当前句放大突出。
 func (m *Model) subtitleCueLines(rows, width int, pos time.Duration) []string {
 	if rows <= 0 {
 		return nil
@@ -988,29 +988,78 @@ func (m *Model) subtitleCueLines(rows, width int, pos time.Duration) []string {
 	if anchor < 0 {
 		anchor = len(cues) - 1
 	}
-	start := anchor - rows/2
+	// 当前句渲染为加宽加粗的高亮横幅，只在上方预留一行空白抬高视线；
+	// 下方不留白，避免滚动时后续字幕行整体上下跳动。
+	banner := current >= 0 && rows >= 4
+	budget := rows
+	if banner {
+		budget = rows - 1
+	}
+	start := anchor - budget/2
 	if start < 0 {
 		start = 0
 	}
-	end := start + rows
+	end := start + budget
 	if end > len(cues) {
 		end = len(cues)
-		start = end - rows
+		start = end - budget
 		if start < 0 {
 			start = 0
 		}
 	}
-	lines := make([]string, 0, end-start)
+	lines := make([]string, 0, rows)
 	for i := start; i < end; i++ {
-		text := truncate(cues[i].Text, width-8)
-		stamp := formatDuration(cues[i].Start)
 		if i == current {
-			lines = append(lines, m.styles.Accent.Bold(true).Render("♪ "+text))
+			if banner {
+				lines = append(lines, "")
+			}
+			lines = append(lines, m.nowCueBanner(cues[i].Text, width))
 			continue
 		}
+		text := truncate(cues[i].Text, width-8)
+		stamp := formatDuration(cues[i].Start)
 		lines = append(lines, m.styles.Muted.Render("  "+stamp+"  "+text))
 	}
 	return lines
+}
+
+// nowCueBanner 把正在播放的字幕渲染成整行铺底的加粗横幅：
+// 字符间距拉开到约 1.5 倍宽，配合高亮底色，明显区别于普通字幕行。
+func (m *Model) nowCueBanner(text string, width int) string {
+	if width < 6 {
+		return m.styles.Accent.Bold(true).Render(ansi.Truncate("♪ "+text, width, "…"))
+	}
+	inner := width - 2
+	label := "♪ " + text
+	if spaced := "♪ " + spreadCueText(text); lipgloss.Width(spaced) <= inner {
+		label = spaced
+	}
+	label = ansi.Truncate(label, inner, "…")
+	return lipgloss.NewStyle().
+		Foreground(m.styles.Theme.Accent).
+		Background(m.styles.Theme.SelectBg).
+		Bold(true).
+		Padding(0, 1).
+		Width(width).
+		Render(label)
+}
+
+// spreadCueText 每隔一个字符插入空格，把字幕横向拉伸到约 1.5 倍宽，
+// 在终端字号无法真正放大的前提下营造「字号更大」的观感。
+func spreadCueText(text string) string {
+	runes := []rune(strings.TrimSpace(text))
+	if len(runes) < 2 {
+		return string(runes)
+	}
+	var b strings.Builder
+	b.Grow(len(runes) * 2)
+	for i, r := range runes {
+		if i > 0 && i%2 == 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 func (m *Model) subtitleNextIndex(pos time.Duration) int {
@@ -1238,18 +1287,33 @@ func (m *Model) loginView(height int) string {
 }
 
 func (m *Model) pickerPanel(height int) string {
-	rows := height - 3
+	rows := m.pickerRows()
+	if rows > height-3 {
+		rows = height - 3
+	}
 	if rows < 1 {
 		rows = 1
 	}
 	lines := make([]string, 0, rows)
 	if len(m.playlists) == 0 {
-		lines = append(lines, m.styles.Muted.Render("暂无播放列表，按 c 新建"))
+		lines = append(lines, m.styles.Muted.Render("暂无播放列表，按 c 新建并收藏"))
 	}
-	for i, playlist := range m.playlists {
-		selected := i == m.pickCursor
-		row := fmt.Sprintf(" %s  %s", truncate(playlist.Name, 30), m.styles.Muted.Render(fmt.Sprintf("%d 部", playlist.WorksCount)))
-		if selected {
+	cursor := m.pickCursor
+	if cursor >= len(m.playlists) {
+		cursor = len(m.playlists) - 1
+	}
+	end := m.pickOffset + rows
+	if end > len(m.playlists) {
+		end = len(m.playlists)
+	}
+	for i := m.pickOffset; i < end; i++ {
+		playlist := m.playlists[i]
+		mark := " "
+		if m.pickMembers[playlist.ID] {
+			mark = m.styles.Success.Render("✓")
+		}
+		row := fmt.Sprintf(" %s %s  %s", mark, truncate(playlist.Name, 28), m.styles.Muted.Render(fmt.Sprintf("%d 部", playlist.WorksCount)))
+		if i == cursor {
 			row = m.styles.RowSelected.Width(m.width - 2).Render(truncate(row, m.width-2))
 		}
 		lines = append(lines, row)
@@ -1257,18 +1321,22 @@ func (m *Model) pickerPanel(height int) string {
 	for len(lines) < rows {
 		lines = append(lines, "")
 	}
-	return m.panel("加入播放列表 · enter 确认 · esc 取消", strings.Join(lines, "\n"), m.width, height, true)
+	title := "加入播放列表"
+	if m.pickTarget.ID != 0 {
+		title = "加入播放列表 · " + api.FormatWorkID(m.pickTarget.ID)
+	}
+	return m.panel(title+" · enter 确认 · c 新建 · esc 取消", strings.Join(lines, "\n"), m.width, height, true)
 }
 
 func (m *Model) helpPanel(width, height int) string {
 	sections := [][2]string{
 		{"当前页面", m.modeHints() + " · " + m.pageName()},
 		{"导航", "1 浏览  2 最近  3 热门  4 随心听  5 分类  6 播放列表  7 收藏  8 设置  9 账户  tab 循环切标签  ←/→ 翻页  / 搜索  F 筛选  J 定位  : 命令"},
-		{"随心听", "4 打开随心听页  enter 随机挑选作品  j/k 选音轨  enter 播放选中  N 换一部  t/T 分类  R 开启/关闭"},
-		{"列表", "j/k 或 ↑/↓ 上下  ctrl+d/u 翻页  g/G 首尾  enter 详情  P 播放  v 播放页  a 收藏  f 评分  l 收听状态  D 删除评分"},
-		{"排序", "s 切换排序  S 切换升降序  ←/→ 或 ctrl+←/→ 翻页"},
-		{"详情", "j/k 或 ↑/↓ 音轨  t/T 切换分类（全部/音频/字幕/图片/文档）  enter 播放  P 全部播放  c 封面  esc 返回"},
-		{"播放页", "v 打开/esc 关闭  封面 + 同步字幕（有字幕文件时）  j/k 相似推荐  enter 打开  space 播放/暂停  n/p 切歌  tab 关页并切标签"},
+		{"随心听", "4 打开随心听页  enter 随机挑选作品  j/k 选音轨  enter 播放选中  N 换一部  t/T 分类  a 加入默认播放列表  A 标记想听  R 开启/关闭"},
+		{"列表", "j/k 或 ↑/↓ 上下  ctrl+d/u 翻页  g/G 首尾  enter 详情  P 播放  v 播放页  a 加入默认播放列表  A 标记想听  ctrl+a 选择其他列表  f 评分  l 收听状态  D 删除评分"},
+		{"排序", "s 切换排序（收藏与播放列表固定按加入时间倒序）  S 切换升降序  ←/→ 或 ctrl+←/→ 翻页"},
+		{"详情", "j/k 或 ↑/↓ 音轨  t/T 切换分类（全部/音频/字幕/图片/文档）  enter 播放  P 全部播放  a 加入默认播放列表  A 标记想听  ctrl+a 选择其他列表  c 封面  esc 返回"},
+		{"播放页", "v 打开/esc 关闭  封面 + 同步字幕（有字幕文件时）  j/k 相似推荐  enter 打开  space 播放/暂停  n/p 切歌  a 加入默认播放列表  A 标记想听  tab 关页并切标签"},
 		{"播放", "space 播放/暂停  n/p 上/下一首  ←/→ 5秒  [/] 30秒  ↑/↓ 音量  m 静音  </> 倍速"},
 		{"鼠标", "滚轮滚动列表 点击选中条目 点击顶部标签切页 点击进度条跳转"},
 		{"命令", "sort rating | goto RJ012345 | vol 60 | speed 1.5 | filter 关键词 | theme dark | cache 1GB | cache clear"},
@@ -1276,7 +1344,7 @@ func (m *Model) helpPanel(width, height int) string {
 		{"分类", "5 打开分类页  1/2/3 或 ←/→ 切换标签/社团/声优  F 过滤  enter 查看作品  esc 先清筛选再退出"},
 		{"命令3", "mirror asmr-one | proxy http://127.0.0.1:7890 | proxy off | stats | login | logout | radio | radio off"},
 		{"命令4", "version | update check | update | uninstall（需 yes 确认，yes --all 一并删除数据）"},
-		{"播放列表", "enter 打开  c 新建  e 重命名  d 删除  L 点赞  R 刷新  x 移出作品"},
+		{"播放列表", "enter 打开  c 新建  e 重命名  d 删除  L 点赞  R 刷新  x 移出作品  a 把作品加入其他列表"},
 		{"配色", "设置页主题行 ←/→ 即时预览  也可 :theme " + strings.Join(ThemeNames(), " / ")},
 		{"说明", "搜索支持 $tag:xxx$ $va:xxx$ $circle:xxx$ $rate:4-5$ $price:0-1000$ 等命名空间语法"},
 		{"关于", "asmroner v" + selfupdate.Version + " · asmr.one 命令行浏览播放器 · esc/? 关闭帮助"},
@@ -1447,7 +1515,7 @@ func (m *Model) viewHintLine() string {
 func (m *Model) modeHints() string {
 	switch m.mode {
 	case modeDetail:
-		return "j/k 或 ↑/↓ 音轨 · t/T 切换分类 · ←/→ 翻页 · enter 播放 · P 全部 · c 封面 · esc 返回 · ? 帮助"
+		return "j/k 或 ↑/↓ 音轨 · t/T 切换分类 · ←/→ 翻页 · enter 播放 · P 全部 · a 加入列表 · A 想听 · c 封面 · esc 返回 · ? 帮助"
 	case modePlaylists:
 		return "j/k 或 ↑/↓ 移动 · enter 打开 · c 新建 · e 重命名 · d 删除 · ? 帮助"
 	case modeSettings:
@@ -1467,14 +1535,14 @@ func (m *Model) modeHints() string {
 		}
 		return "j/k 或 ↑/↓ 移动 · 1/2/3 或 ←/→ 切换分组 · F 过滤 · enter 查看 · tab 切标签 · esc 返回"
 	case modeRecent:
-		return "j/k 或 ↑/↓ 移动 · enter 详情 · P 播放 · esc 返回 · ? 帮助"
+		return "j/k 或 ↑/↓ 移动 · enter 详情 · P 播放 · a 加入列表 · A 想听 · esc 返回 · ? 帮助"
 	case modeRadio:
 		if m.radio {
-			return "j/k 选音轨 · enter 播放选中 · N 换一部 · t/T 分类 · R 停止 · tab 切标签 · esc 返回"
+			return "j/k 选音轨 · enter 播放选中 · N 换一部 · t/T 分类 · a 加入列表 · A 想听 · R 停止 · tab 切标签 · esc 返回"
 		}
 		return "enter 随机挑选作品 · tab 切标签 · esc 返回 · ? 帮助"
 	}
-	hints := "j/k 或 ↑/↓ 移动 · tab 切标签 · ←/→ 翻页 · enter 详情 · P 播放 · v 播放页 · / 搜索 · F 筛选 · ? 帮助"
+	hints := "j/k 或 ↑/↓ 移动 · tab 切标签 · ←/→ 翻页 · enter 详情 · P 播放 · v 播放页 · a 加入列表 · A 想听 · / 搜索 · F 筛选 · ? 帮助"
 	if m.filter != "" {
 		hints = fmt.Sprintf("筛选「%s」%d 项 · F 修改 · esc 清除 · enter 详情 · ? 帮助", m.filter, len(m.works))
 	}

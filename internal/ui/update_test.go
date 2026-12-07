@@ -10,6 +10,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"github.com/fireinrain/asmroner/internal/api"
 )
@@ -188,6 +189,36 @@ func TestThemeCycleOrder(t *testing.T) {
 	}
 	if got := NextTheme("dark", len(themeOrder)); got != "dark" {
 		t.Fatalf("整圈循环 = %q，期望回到 dark", got)
+	}
+}
+
+func TestThemeDefinitionsComplete(t *testing.T) {
+	seen := map[string]bool{}
+	for _, name := range themeOrder {
+		if seen[name] {
+			t.Fatalf("主题 %q 在展示顺序中重复", name)
+		}
+		seen[name] = true
+		th, ok := themes[name]
+		if !ok {
+			t.Fatalf("展示顺序中的主题 %q 缺少配色定义", name)
+		}
+		if th.Name != name || th.Label == "" {
+			t.Fatalf("主题 %q 元数据不完整：%+v", name, th)
+		}
+		for field, color := range map[string]lipgloss.Color{
+			"Accent": th.Accent, "AccentDim": th.AccentDim, "Muted": th.Muted,
+			"Text": th.Text, "Success": th.Success, "Warning": th.Warning,
+			"Danger": th.Danger, "Border": th.Border, "BorderFocus": th.BorderFocus,
+			"SelectBg": th.SelectBg, "HeaderBg": th.HeaderBg,
+		} {
+			if color == "" {
+				t.Fatalf("主题 %q 缺少 %s 配色", name, field)
+			}
+		}
+	}
+	if len(seen) != len(ThemeNames()) {
+		t.Fatalf("展示顺序覆盖 %d 个主题，实际定义 %d 个", len(seen), len(ThemeNames()))
 	}
 }
 

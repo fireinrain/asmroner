@@ -4,8 +4,8 @@ import "context"
 
 func (c *Client) Reviews(ctx context.Context, page, pageSize int, filter string) (WorkPage, error) {
 	params := NewParams().
-		Set("order", "id").
-		Set("sort", "asc").
+		Set("order", "updated_at").
+		Set("sort", "desc").
 		Set("page", page).
 		Set("pageSize", pageSize)
 	if filter != "" {
