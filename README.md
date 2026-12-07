@@ -11,6 +11,29 @@
 - 所有配置、数据库、日志与缓存统一存放在 `~/.asmroner`
 - 内置 `:version` / `:update` / `:uninstall` 命令，配合跨平台安装脚本
 
+<details>
+<summary>点击展开界面截图</summary>
+
+![](docs/screenshots/screenshot-01.jpg)
+
+![](docs/screenshots/screenshot-02.jpg)
+
+![](docs/screenshots/screenshot-03.jpg)
+
+![](docs/screenshots/screenshot-04.jpg)
+
+![](docs/screenshots/screenshot-05.jpg)
+
+![](docs/screenshots/screenshot-06.jpg)
+
+![](docs/screenshots/screenshot-07.jpg)
+
+![](docs/screenshots/screenshot-08.jpg)
+
+![](docs/screenshots/screenshot-09.jpg)
+
+</details>
+
 ## 安装
 
 ### macOS / Linux
