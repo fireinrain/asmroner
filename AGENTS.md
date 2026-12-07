@@ -87,7 +87,12 @@ CGO_ENABLED=0 go build ./...
 - Always use parameterized SQL queries (`?` / `$1`); never concatenate user input into SQL strings or shell commands.
 - Validate all external inputs at the boundary (`handler` / CLI flags / config loader).
 
-## 7. Agent Workflow & Guardrails
+## 7. File Editing Rules (Strict)
+- Always read the target file range immediately before calling the `edit` tool to ensure exact whitespace, indentation, and line matching.
+- Include 3–5 lines of unique surrounding context in every `edit` patch, and keep each edit small and focused.
+- NEVER use Python, Perl, sed, or shell scripts in the terminal to modify source code files. If an `edit` call fails, re-read the file first and retry with accurate context (or use full-file write for small files).
+
+## 8. Agent Workflow & Guardrails
 
 - **Read before editing:** Inspect the target file and its callers/tests before proposing changes.
 - **Minimal, focused diffs:** Only modify code directly related to the task. Do not opportunistically reformat or refactor unrelated files.
