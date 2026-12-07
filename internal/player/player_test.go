@@ -298,6 +298,63 @@ func TestEnsureFileStopsOnUnauthorized(t *testing.T) {
 	}
 }
 
+func TestEnsureFileAbortsWhenSuperseded(t *testing.T) {
+	payload := bytes.Repeat([]byte("c"), 256<<10)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		for i := 0; i < len(payload); i += 1024 {
+			select {
+			case <-r.Context().Done():
+				return
+			default:
+			}
+			if _, err := w.Write(payload[i : i+1024]); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(3 * time.Millisecond)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	p := newDownloadPlayer(t)
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.ensureFileWithSeq(Track{Hash: "hash", URL: server.URL + "/track.mp3", Title: "demo"}, 0)
+		done <- err
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for p.Snapshot().Buffered <= 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("下载没有开始")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// 模拟新的点播请求接管：递增序号并取消正在进行的下载。
+	p.mu.Lock()
+	p.loadSeq = 1
+	cancel := p.loadCancel
+	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrPlaySuperseded) {
+			t.Fatalf("err = %v，期望 ErrPlaySuperseded", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("被取代的下载没有及时退出")
+	}
+}
+
 func TestParseContentRange(t *testing.T) {
 	cases := []struct {
 		in           string

@@ -134,6 +134,9 @@ type Model struct {
 	npCoverH     int
 	npCoverLines []string
 	npLoadingID  uint32
+	npTitle      string
+	npWorkID     uint32
+	playSeq      uint64
 
 	user       api.User
 	loginName  textinput.Model
@@ -359,11 +362,16 @@ func (m *Model) saveConfig() {
 	m.storeFailed("保存配置", m.cfg.Save())
 }
 
+// PersistConfig 在退出前把内存中的配置再落盘一次，确保最后一次改动不会丢失。
+func (m *Model) PersistConfig() {
+	m.saveConfig()
+}
+
 func (m *Model) rebuildClient() error {
 	client, err := api.NewClient(api.Options{
 		BaseURL:   m.cfg.BaseURL(),
 		UserAgent: m.cfg.UserAgent,
-		Proxy:     m.cfg.Proxy,
+		Proxy:     m.cfg.EffectiveProxy(),
 	})
 	if err != nil {
 		return fmt.Errorf("重建 API 客户端: %w", err)
@@ -765,31 +773,36 @@ func (m *Model) playQueueAt(idx int, start time.Duration) tea.Cmd {
 	if work.ID == 0 {
 		work, _ = m.cachedWork(track.WorkID)
 	}
-	if err := m.player.Play(track, start); err != nil {
-		if api.IsUnauthorized(err) {
-			m.pendingPlay = &track
-			m.setStatus("登录状态已失效，重新登录后将自动继续播放 " + track.Title)
-			return nil
-		}
-		m.lastErr = err.Error()
-		m.setToast("播放失败：" + err.Error())
-		return nil
-	}
 	m.playLabel = api.FormatWorkID(track.WorkID)
 	if title := work.DisplayTitle(); title != "" {
 		m.playLabel += " " + title
 	}
-	m.setStatus(fmt.Sprintf("正在播放 %s", track.Title))
-	ctx, cancel := m.storeCtx()
-	err := m.store.BumpListen(ctx, track.WorkID, 0)
-	cancel()
-	m.storeFailed("记录播放", err)
-	m.saveHistory(track, start)
+	// 立即切到播放页并展示缓冲状态，真正的下载与解码放到后台执行，避免界面卡住。
+	prev := m.nowPlaying
 	m.nowPlaying = true
+	m.npTitle = track.Title
+	if m.npTitle == "" {
+		m.npTitle = track.Path
+	}
 	m.npCoverID = 0
 	m.npCoverW, m.npCoverH = 0, 0
 	m.npCoverLines = nil
-	return tea.Batch(m.prepareSubtitle(track), m.ensurePlayingCover())
+	m.npWorkID = track.WorkID
+	m.playSeq++
+	m.setStatus("正在缓冲 " + m.npTitle + " …")
+	return tea.Batch(
+		m.playTrackCmd(track, start, prev, m.playSeq),
+		m.prepareSubtitle(track),
+		m.ensurePlayingCoverFor(track.WorkID),
+	)
+}
+
+// playTrackCmd 在后台完成加载与播放，结果通过 playStartedMsg 回传。
+func (m *Model) playTrackCmd(track player.Track, start time.Duration, prev bool, seq uint64) tea.Cmd {
+	p := m.player
+	return func() tea.Msg {
+		return playStartedMsg{track: track, start: start, prev: prev, seq: seq, err: p.Play(track, start)}
+	}
 }
 
 // prepareSubtitle 在开始播放时加载当前音轨对应的字幕。
@@ -807,10 +820,21 @@ func (m *Model) prepareSubtitle(track player.Track) tea.Cmd {
 	return m.loadSubtitleCmd(key, track.Subtitle)
 }
 
+// npWork 返回播放页应展示封面的作品 ID：缓冲阶段取点播目标，其余取播放器当前音轨。
+func (m *Model) npWork(snap player.Snapshot) uint32 {
+	if m.npWorkID != 0 {
+		return m.npWorkID
+	}
+	return snap.Track.WorkID
+}
+
 // ensurePlayingCover 在播放页打开时补齐当前作品的封面，避免重复请求。
 func (m *Model) ensurePlayingCover() tea.Cmd {
-	snap := m.player.Snapshot()
-	id := snap.Track.WorkID
+	return m.ensurePlayingCoverFor(m.npWork(m.player.Snapshot()))
+}
+
+// ensurePlayingCoverFor 按作品 ID 补齐播放页封面，供缓冲阶段提前加载。
+func (m *Model) ensurePlayingCoverFor(id uint32) tea.Cmd {
 	if id == 0 || !m.coverOn {
 		return nil
 	}

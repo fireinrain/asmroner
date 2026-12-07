@@ -77,6 +77,14 @@ type authFailedMsg struct {
 	err   error
 }
 
+type playStartedMsg struct {
+	track player.Track
+	start time.Duration
+	prev  bool
+	seq   uint64
+	err   error
+}
+
 type playerEventMsg struct {
 	ev player.Event
 }

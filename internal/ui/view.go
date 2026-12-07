@@ -54,6 +54,21 @@ func (m *Model) spinnerChar() string {
 	return spinnerFrames[m.spinner%len(spinnerFrames)]
 }
 
+// buffering 判断当前是否处于"已点播但还没开始出声"的缓冲阶段：
+// 点播后 npTitle 立即赋值，下载完成并开始解码后才清空。
+func (m *Model) buffering(snap player.Snapshot) bool {
+	return m.npTitle != "" || snap.State == player.StateLoading
+}
+
+// bufferLabel 生成缓冲提示文本，带下载百分比便于判断进度。
+func (m *Model) bufferLabel(snap player.Snapshot) string {
+	label := spinnerFrames[m.spinner%len(spinnerFrames)] + " 缓冲中"
+	if snap.Buffered > 0 {
+		label += fmt.Sprintf(" %d%%", int(snap.Buffered*100))
+	}
+	return label
+}
+
 func (m *Model) viewHeader(snap player.Snapshot) string {
 	title := lipgloss.NewStyle().Bold(true).Foreground(m.styles.Theme.Accent).Render("♪ asmroner")
 	tabs := []struct {
@@ -591,8 +606,9 @@ func (m *Model) nowPlayingView(height int, snap player.Snapshot) string {
 func (m *Model) nowPlayingCoverPanel(width, height int, snap player.Snapshot) string {
 	innerW := width - 2
 	lines := make([]string, 0, height-2)
+	npWork := m.npWork(snap)
 	if m.coverOn {
-		if m.npCoverID == snap.Track.WorkID && len(m.npCoverLines) > 0 {
+		if m.npCoverID == npWork && len(m.npCoverLines) > 0 {
 			for _, line := range m.npCoverLines {
 				lines = append(lines, ansi.Truncate(line, innerW, "…"))
 			}
@@ -608,7 +624,10 @@ func (m *Model) nowPlayingCoverPanel(width, height int, snap player.Snapshot) st
 		}
 	}
 	lines = append(lines, "")
-	title := snap.Track.Title
+	title := m.npTitle
+	if title == "" {
+		title = snap.Track.Title
+	}
 	if title == "" {
 		title = snap.Track.Path
 	}
@@ -619,15 +638,19 @@ func (m *Model) nowPlayingCoverPanel(width, height int, snap player.Snapshot) st
 	}
 	lines = append(lines, m.styles.Muted.Render(truncate(label, innerW)))
 	state := "▶ 播放中"
-	switch snap.State {
-	case player.StatePaused:
+	buffering := m.buffering(snap)
+	switch {
+	case buffering:
+		state = m.bufferLabel(snap)
+	case snap.State == player.StatePaused:
 		state = "⏸ 已暂停"
-	case player.StateLoading:
-		state = m.spinnerChar() + " 加载中"
-	case player.StateIdle:
+	case snap.State == player.StateIdle:
 		state = "■ 已停止"
 	}
 	lines = append(lines, m.styles.Success.Render(state))
+	if buffering {
+		lines = append(lines, m.styles.Muted.Render("正在下载音频，请稍候…"))
+	}
 	if m.subtitle != nil && len(m.subtitle.cues) > 0 {
 		lines = append(lines, m.styles.Muted.Render("字幕已载入 · "+fmt.Sprintf("%d 条", len(m.subtitle.cues))))
 	}
@@ -722,7 +745,7 @@ func (m *Model) nowPlayingStackedPanel(width, height int, snap player.Snapshot) 
 		rows = 3
 	}
 	lines := make([]string, 0, rows)
-	if m.coverOn && m.npCoverID == snap.Track.WorkID && len(m.npCoverLines) > 0 {
+	if m.coverOn && m.npCoverID == m.npWork(snap) && len(m.npCoverLines) > 0 {
 		coverRows := rows / 3
 		if coverRows < 4 {
 			coverRows = 4
@@ -731,7 +754,10 @@ func (m *Model) nowPlayingStackedPanel(width, height int, snap player.Snapshot) 
 			lines = append(lines, ansi.Truncate(m.npCoverLines[i], innerW, "…"))
 		}
 	}
-	title := snap.Track.Title
+	title := m.npTitle
+	if title == "" {
+		title = snap.Track.Title
+	}
 	if title == "" {
 		title = snap.Track.Path
 	}
@@ -791,6 +817,11 @@ func (m *Model) settingsView(height int) string {
 	if m.setupRequired {
 		lines = append(lines, m.styles.Warning.Render(" "+truncate(m.setupNotice(), m.width-2)))
 		lines = append(lines, m.styles.Muted.Render(" 连通检测通过后会自动加载内容"))
+		lines = append(lines, "")
+	}
+	// 非法代理只暂时禁用、不销毁原值，这里常驻提示，避免用户以为配置被清空了。
+	if warning := m.cfg.ProxyWarning(); warning != "" {
+		lines = append(lines, m.styles.Warning.Render(" "+truncate(warning, m.width-2)))
 		lines = append(lines, "")
 	}
 	end := m.settingOffset + visible
@@ -976,17 +1007,23 @@ func (m *Model) pageName() string {
 
 func (m *Model) viewPlayerLine(snap player.Snapshot) string {
 	var left string
-	if snap.Track.WorkID == 0 {
+	if m.npWork(snap) == 0 && m.npTitle == "" {
 		left = m.styles.Muted.Render("♪ 未在播放")
 	} else {
 		state := "▶"
 		if snap.State == player.StatePaused {
 			state = "⏸"
 		}
-		if snap.State == player.StateLoading {
-			state = m.spinnerChar()
+		if m.buffering(snap) {
+			state = spinnerFrames[m.spinner%len(spinnerFrames)]
+			if snap.Buffered > 0 {
+				state += fmt.Sprintf(" %d%%", int(snap.Buffered*100))
+			}
 		}
-		title := snap.Track.Title
+		title := m.npTitle
+		if title == "" {
+			title = snap.Track.Title
+		}
 		if title == "" {
 			title = snap.Track.Path
 		}

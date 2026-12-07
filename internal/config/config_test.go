@@ -188,7 +188,7 @@ func TestExists(t *testing.T) {
 	}
 }
 
-func TestLoadIgnoresInvalidProxy(t *testing.T) {
+func TestLoadKeepsInvalidProxyButDisables(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("ASMRONER_HOME", dir)
 	if err := os.MkdirAll(ConfigDir(), 0o755); err != nil {
@@ -201,12 +201,15 @@ func TestLoadIgnoresInvalidProxy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() 失败：%v", err)
 	}
-	if cfg.Proxy != "" {
-		t.Fatalf("Proxy = %q，期望非法代理被清空", cfg.Proxy)
+	if cfg.Proxy != "ftp://127.0.0.1:21" {
+		t.Fatalf("Proxy = %q，期望原值被保留", cfg.Proxy)
+	}
+	if cfg.EffectiveProxy() != "" {
+		t.Fatalf("EffectiveProxy() = %q，期望非法代理被暂时禁用", cfg.EffectiveProxy())
 	}
 	problems := strings.Join(cfg.Validate(), "；")
-	if !strings.Contains(problems, "已忽略非法代理") {
-		t.Fatalf("Validate() = %q，期望提示已忽略非法代理", problems)
+	if !strings.Contains(problems, "已暂时禁用") {
+		t.Fatalf("Validate() = %q，期望提示代理已暂时禁用", problems)
 	}
 	if err := cfg.Save(); err != nil {
 		t.Fatalf("Save() 失败：%v", err)
@@ -215,10 +218,10 @@ func TestLoadIgnoresInvalidProxy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("二次 Load() 失败：%v", err)
 	}
-	if reloaded.Proxy != "" {
-		t.Fatalf("重载后 Proxy = %q，期望仍为空", reloaded.Proxy)
+	if reloaded.Proxy != "ftp://127.0.0.1:21" {
+		t.Fatalf("重载后 Proxy = %q，期望原值仍被保留", reloaded.Proxy)
 	}
-	if problems := reloaded.Validate(); len(problems) != 0 {
-		t.Fatalf("重载后 Validate() = %v，期望无问题", problems)
+	if reloaded.EffectiveProxy() != "" {
+		t.Fatalf("重载后 EffectiveProxy() = %q，期望仍被禁用", reloaded.EffectiveProxy())
 	}
 }

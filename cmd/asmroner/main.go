@@ -94,7 +94,7 @@ func run() error {
 	client, err := api.NewClient(api.Options{
 		BaseURL:   cfg.BaseURL(),
 		UserAgent: cfg.UserAgent,
-		Proxy:     cfg.Proxy,
+		Proxy:     cfg.EffectiveProxy(),
 	})
 	if err != nil {
 		return fmt.Errorf("初始化 API 客户端: %w", err)
@@ -144,6 +144,10 @@ func run() error {
 		return fmt.Errorf("运行 TUI: %w", err)
 	}
 	logger.Info("shutdown")
+	model.PersistConfig()
+	if err := st.Checkpoint(context.Background()); err != nil {
+		logger.Warn("checkpoint store failed", "err", err)
+	}
 	p.Stop()
 	return nil
 }

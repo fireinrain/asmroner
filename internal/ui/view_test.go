@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -104,6 +105,39 @@ func TestViewRenderDetail(t *testing.T) {
 	}
 	if !strings.Contains(view, "第一轨") {
 		t.Fatal("detail view should list tracks")
+	}
+}
+
+func TestPlayQueueAtShowsBufferingImmediately(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 110, Height: 32})
+	track := player.Track{WorkID: 123456, Title: "第一轨", Path: "track.mp3", URL: "http://127.0.0.1:1/track.mp3"}
+	m.queue = []player.Track{track}
+
+	// 点播不能阻塞：点击后应立即进入播放页并显示缓冲提示。
+	if cmd := m.playQueueAt(0, 0); cmd == nil {
+		t.Fatal("playQueueAt 应返回后台加载命令")
+	}
+	if !m.nowPlaying {
+		t.Fatal("点击播放后应立即切到播放页")
+	}
+	if m.npTitle != track.Title {
+		t.Fatalf("npTitle = %q，期望 %q", m.npTitle, track.Title)
+	}
+	if !strings.Contains(m.status, "缓冲") {
+		t.Fatalf("status = %q，期望包含缓冲提示", m.status)
+	}
+	if view := m.View(); !strings.Contains(view, "缓冲中") {
+		t.Fatal("缓冲阶段视图应显示缓冲指示")
+	}
+
+	// 加载失败的回执要把界面回退，避免用户一直停在缓冲提示上。
+	m.Update(playStartedMsg{track: track, prev: false, seq: m.playSeq, err: errors.New("boom")})
+	if m.nowPlaying {
+		t.Fatal("播放失败应回退到原页面")
+	}
+	if m.npTitle != "" {
+		t.Fatalf("npTitle = %q，期望清空", m.npTitle)
 	}
 }
 

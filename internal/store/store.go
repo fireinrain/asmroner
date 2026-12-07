@@ -45,6 +45,14 @@ func (s *Store) Close() error {
 	return nil
 }
 
+// Checkpoint 主动把 WAL 日志合并回主库，降低进程被强制结束时的数据丢失风险。
+func (s *Store) Checkpoint(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		return fmt.Errorf("checkpoint store: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) migrate(ctx context.Context) error {
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS works (

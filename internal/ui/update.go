@@ -186,6 +186,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		if m.width > 2 {
+			// 预留最右一列：写满整行最后一格会让终端进入待换行状态，
+			// 帧差分渲染跳过未变行时会残留上一帧内容，形成重影。
+			m.width--
+		}
 		m.ensureVisible()
 		m.refreshCover()
 		return m, m.ensurePlayingCover()
@@ -385,6 +390,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.refreshCurrent()
 	case selfUpdateMsg:
 		return m, m.handleSelfUpdate(msg)
+	case playStartedMsg:
+		return m, m.handlePlayStarted(msg)
 	case playerEventMsg:
 		cmd := waitPlayerEvent(m.player.Events())
 		if msg.ev.Kind == player.EventEnded {
@@ -421,6 +428,36 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.updateMouse(msg)
 	}
 	return m, nil
+}
+
+// handlePlayStarted 处理后台播放的回执：成功则记录收听，失败则回退提示。
+func (m *Model) handlePlayStarted(msg playStartedMsg) tea.Cmd {
+	// 只认最新一次点播的回执，过期回执不再改动界面状态。
+	if msg.seq != m.playSeq || errors.Is(msg.err, player.ErrPlaySuperseded) {
+		return nil
+	}
+	if msg.err != nil {
+		m.nowPlaying = msg.prev
+		m.npTitle = ""
+		m.npWorkID = 0
+		if api.IsUnauthorized(msg.err) {
+			m.pendingPlay = &msg.track
+			m.setStatus("登录状态已失效，重新登录后将自动继续播放 " + msg.track.Title)
+			return nil
+		}
+		m.lastErr = msg.err.Error()
+		m.setToast("播放失败：" + msg.err.Error())
+		return nil
+	}
+	m.npTitle = ""
+	m.npWorkID = 0
+	m.setStatus(fmt.Sprintf("正在播放 %s", msg.track.Title))
+	ctx, cancel := m.storeCtx()
+	err := m.store.BumpListen(ctx, msg.track.WorkID, 0)
+	cancel()
+	m.storeFailed("记录播放", err)
+	m.saveHistory(msg.track, msg.start)
+	return m.ensurePlayingCover()
 }
 
 func (m *Model) handleWorksLoaded(msg worksLoadedMsg) (tea.Model, tea.Cmd) {
@@ -1205,10 +1242,14 @@ func (m *Model) settingsRows() []settingRow {
 	if m.player.CacheLimit() > 0 {
 		cacheLimit = config.FormatSize(m.player.CacheLimit())
 	}
+	proxyValue := m.cfg.Proxy
+	if config.ProxyProblem(proxyValue) != "" {
+		proxyValue = strings.TrimSpace(proxyValue) + "（已暂时禁用）"
+	}
 	return []settingRow{
 		{"网络", "镜像站点", mirror, "prompt:mirror", "镜像名（如 asmr-200）或完整 API 地址"},
 		{"网络", "API 地址", m.cfg.BaseURL(), "", ""},
-		{"网络", "代理", m.cfg.Proxy, "prompt:proxy", "http://127.0.0.1:7890 · socks5://… · 留空关闭"},
+		{"网络", "代理", proxyValue, "prompt:proxy", "http://127.0.0.1:7890 · socks5://… · 留空关闭"},
 		{"网络", "测试连通性", "enter 或 t 检测 API", "probe", ""},
 		{"外观", "主题", ThemeLabel(m.cfg.Theme) + " (" + m.cfg.Theme + ")", "run:theme " + m.nextThemeCommand(), ""},
 		{"外观", "封面显示", map[bool]string{true: "开启", false: "关闭"}[m.coverOn], "run:cover", ""},
@@ -2239,7 +2280,7 @@ func (m *Model) runCommand(line string) tea.Cmd {
 			}
 		}
 		m.setStatus("正在检查更新…")
-		return selfUpdateCmd(m.cfg.Proxy, checkOnly, force)
+		return selfUpdateCmd(m.cfg.EffectiveProxy(), checkOnly, force)
 	case "uninstall", "remove":
 		m.openPrompt("uninstall", "输入 yes 确认卸载，或 yes --all 连同数据目录删除")
 		return textinput.Blink

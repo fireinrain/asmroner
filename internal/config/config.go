@@ -31,9 +31,6 @@ type Config struct {
 	PageSize    int     `toml:"page_size"`
 	DownloadDir string  `toml:"download_dir"`
 	CacheMax    string  `toml:"cache_max_size"`
-
-	// ignoredProxy 记录加载时被丢弃的非法代理，仅用于启动提示，不参与序列化。
-	ignoredProxy string
 }
 
 func Default() Config {
@@ -164,7 +161,7 @@ func Load() (Config, error) {
 		return cfg, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	cfg.normalize()
-	cfg.sanitizeProxy()
+	cfg.normalizeProxy()
 	return cfg, nil
 }
 
@@ -206,11 +203,8 @@ func (c Config) Validate() []string {
 	} else if u.Scheme != "http" && u.Scheme != "https" {
 		problems = append(problems, "API 地址协议仅支持 http/https："+base)
 	}
-	if c.ignoredProxy != "" {
-		problems = append(problems, c.ProxyWarning())
-	}
-	if problem := ProxyProblem(c.Proxy); problem != "" {
-		problems = append(problems, problem)
+	if warning := c.ProxyWarning(); warning != "" {
+		problems = append(problems, warning)
 	}
 	return problems
 }
@@ -236,21 +230,27 @@ func ProxyProblem(proxy string) string {
 	return "代理协议仅支持 http/https/socks5/socks5h：" + proxy
 }
 
-// sanitizeProxy 丢弃非法代理，避免下次启动因客户端初始化失败而无法进入界面。
-func (c *Config) sanitizeProxy() {
+// normalizeProxy 只做空白清理：非法代理保留原值，运行时由 EffectiveProxy 暂时禁用。
+// 这样用户的一次协议笔误不会把配置永久清空，修正后即可自动恢复。
+func (c *Config) normalizeProxy() {
 	c.Proxy = strings.TrimSpace(c.Proxy)
-	if problem := ProxyProblem(c.Proxy); problem != "" {
-		c.ignoredProxy = c.Proxy
-		c.Proxy = ""
-	}
 }
 
-// ProxyWarning 返回加载时被忽略的非法代理，供启动提示使用。
-func (c Config) ProxyWarning() string {
-	if c.ignoredProxy == "" {
+// EffectiveProxy 返回真正用于建连的代理地址：非法代理返回空值（暂时禁用），
+// 但配置里的原始文本保持不变，避免用户输入丢失。
+func (c Config) EffectiveProxy() string {
+	if ProxyProblem(c.Proxy) != "" {
 		return ""
 	}
-	return "已忽略非法代理 " + c.ignoredProxy + "（请在设置页重新填写）"
+	return strings.TrimSpace(c.Proxy)
+}
+
+// ProxyWarning 返回被暂时禁用的非法代理提示，供启动日志与设置页展示。
+func (c Config) ProxyWarning() string {
+	if ProxyProblem(c.Proxy) == "" {
+		return ""
+	}
+	return "代理配置无效，已暂时禁用：" + strings.TrimSpace(c.Proxy) + "（原值已保留，修正后自动恢复）"
 }
 
 // CacheMaxBytes 返回缓存体积上限（字节）。0 表示不限制。

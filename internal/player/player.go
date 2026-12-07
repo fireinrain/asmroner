@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gopxl/beep/v2"
@@ -44,6 +45,9 @@ var errDownloadPermanent = errors.New("下载音频失败")
 
 // errDownloadAuth 表示下载地址的 token 已失效，需要重新登录后再试。
 var errDownloadAuth = errors.New("登录已失效")
+
+// ErrPlaySuperseded 表示本次播放请求已被更新的请求取代，调用方应静默放弃。
+var ErrPlaySuperseded = errors.New("播放请求已被取代")
 
 type Track struct {
 	WorkID   uint32
@@ -118,6 +122,17 @@ type Player struct {
 
 	events  chan Event
 	endOnce sync.Once
+
+	downloadMu sync.Mutex
+	loadSeq    uint64
+	loadCancel context.CancelFunc
+
+	// posSamples / lenSamples 由音频线程在拉取采样时原子累加，
+	// UI 只做无锁读取，避免每帧争抢 beep 的全局 speaker 锁。
+	posSamples atomic.Int64
+	lenSamples atomic.Int64
+	// chainSeq 标识当前播放链，用于在音频线程回调里判定是否仍是最新一条链。
+	chainSeq atomic.Uint64
 }
 
 func New(client *api.Client, cacheDir string) *Player {
@@ -173,20 +188,12 @@ func (p *Player) Snapshot() Snapshot {
 		Loading:  p.loading,
 		Err:      p.lastErr,
 	}
-	if p.decoder != nil && p.format.SampleRate > 0 {
-		speaker.Lock()
-		pos := p.decoder.Position()
-		speaker.Unlock()
-		if pos >= 0 {
-			snap.Position = p.format.SampleRate.D(pos)
+	if p.format.SampleRate > 0 {
+		if pos := p.posSamples.Load(); pos > 0 {
+			snap.Position = p.format.SampleRate.D(int(pos))
 		}
-	}
-	if p.decoder != nil {
-		speaker.Lock()
-		total := p.decoder.Len()
-		speaker.Unlock()
-		if total > 0 && p.format.SampleRate > 0 {
-			snap.Duration = p.format.SampleRate.D(total)
+		if total := p.lenSamples.Load(); total > 0 {
+			snap.Duration = p.format.SampleRate.D(int(total))
 		}
 	}
 	if snap.Duration == 0 && p.track.Duration > 0 {
@@ -256,7 +263,7 @@ func (p *Player) SetSpeed(s float64) error {
 		return nil
 	}
 	pos := p.positionLocked()
-	return p.playLocked(p.track, pos, false)
+	return p.playLocked(p.track, pos, false, p.loadSeq)
 }
 
 func (p *Player) Speed() float64 {
@@ -266,22 +273,25 @@ func (p *Player) Speed() float64 {
 }
 
 func (p *Player) positionLocked() time.Duration {
-	if p.decoder == nil || p.format.SampleRate == 0 {
+	if p.format.SampleRate == 0 {
 		return 0
 	}
-	speaker.Lock()
-	pos := p.decoder.Position()
-	speaker.Unlock()
+	pos := p.posSamples.Load()
 	if pos <= 0 {
 		return 0
 	}
-	return p.format.SampleRate.D(pos)
+	return p.format.SampleRate.D(int(pos))
 }
 
 func (p *Player) Play(track Track, start time.Duration) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.playLocked(track, start, true)
+	if p.loadCancel != nil {
+		p.loadCancel()
+		p.loadCancel = nil
+	}
+	p.loadSeq++
+	return p.playLocked(track, start, true, p.loadSeq)
 }
 
 func (p *Player) Resume() error {
@@ -350,7 +360,7 @@ func (p *Player) Seek(delta time.Duration) error {
 		}
 	}
 	wasPaused := p.state == StatePaused
-	if err := p.playLocked(p.track, pos, false); err != nil {
+	if err := p.playLocked(p.track, pos, false, p.loadSeq); err != nil {
 		return err
 	}
 	if wasPaused {
@@ -374,7 +384,7 @@ func (p *Player) SeekTo(pos time.Duration) error {
 		pos = 0
 	}
 	wasPaused := p.state == StatePaused
-	if err := p.playLocked(p.track, pos, false); err != nil {
+	if err := p.playLocked(p.track, pos, false, p.loadSeq); err != nil {
 		return err
 	}
 	if wasPaused {
@@ -413,6 +423,8 @@ func (p *Player) stopLocked() {
 		p.file = nil
 	}
 	p.vol = nil
+	p.posSamples.Store(0)
+	p.lenSamples.Store(0)
 }
 
 func (p *Player) ensureInitialized() error {
@@ -426,7 +438,7 @@ func (p *Player) ensureInitialized() error {
 	return nil
 }
 
-func (p *Player) playLocked(track Track, start time.Duration, announce bool) error {
+func (p *Player) playLocked(track Track, start time.Duration, announce bool, seq uint64) error {
 	if err := p.ensureInitialized(); err != nil {
 		return err
 	}
@@ -436,8 +448,11 @@ func (p *Player) playLocked(track Track, start time.Duration, announce bool) err
 	p.lastErr = ""
 	p.track = track
 	p.mu.Unlock()
-	path, err := p.ensureFile(track)
+	path, err := p.ensureFileWithSeq(track, seq)
 	p.mu.Lock()
+	if p.loadSeq != seq {
+		return ErrPlaySuperseded
+	}
 	p.loading = false
 	if err != nil {
 		p.state = StateIdle
@@ -464,21 +479,25 @@ func (p *Player) playLocked(track Track, start time.Duration, announce bool) err
 	p.format = format
 	p.state = StatePlaying
 
+	startSamples := 0
 	if start > 0 && format.SampleRate > 0 {
-		samples := int(start.Seconds() * float64(format.SampleRate))
-		if samples < decoder.Len() {
-			if err := decoder.Seek(samples); err != nil {
+		startSamples = int(start.Seconds() * float64(format.SampleRate))
+		if startSamples < decoder.Len() {
+			if err := decoder.Seek(startSamples); err != nil {
 				p.lastErr = err.Error()
 			}
 		}
 	}
+	p.posSamples.Store(int64(startSamples))
+	p.lenSamples.Store(int64(decoder.Len()))
 	p.buildChainLocked(announce)
 	return nil
 }
 
 func (p *Player) buildChainLocked(announce bool) {
 	ratio := float64(p.format.SampleRate) / float64(outputRate) * p.speed
-	resampled := beep.ResampleRatio(4, ratio, p.decoder)
+	counter := &countingStreamer{src: p.decoder, n: &p.posSamples}
+	resampled := beep.ResampleRatio(4, ratio, counter)
 	p.vol = &effects.Volume{
 		Streamer: resampled,
 		Base:     2,
@@ -487,22 +506,62 @@ func (p *Player) buildChainLocked(announce bool) {
 	}
 	ctrl := &beep.Ctrl{Streamer: p.vol}
 	p.ctrl = ctrl
+	seq := p.chainSeq.Add(1)
 	track := p.track
 	ended := beep.Callback(func() {
-		p.mu.Lock()
-		if p.ctrl != ctrl {
-			p.mu.Unlock()
-			return
-		}
-		p.state = StateIdle
-		p.mu.Unlock()
-		p.events <- Event{Kind: EventEnded, Track: track}
+		// 该回调运行在音频线程上，且此时持有 beep 的全局 speaker 锁。
+		// 绝不能在这里获取 p.mu 或阻塞发送 channel，否则会与 UI 线程形成锁环，
+		// 造成界面永久冻死；改为投递到独立 goroutine 处理。
+		go p.handleEnded(seq, track)
 	})
 	speaker.Clear()
 	speaker.Play(beep.Seq(ctrl, ended))
 }
 
+// handleEnded 在音频线程之外处理播放结束：先确认仍是当前播放链，再更新状态并通知 UI。
+func (p *Player) handleEnded(seq uint64, track Track) {
+	p.mu.Lock()
+	if p.chainSeq.Load() != seq {
+		p.mu.Unlock()
+		return
+	}
+	p.state = StateIdle
+	p.mu.Unlock()
+	select {
+	case p.events <- Event{Kind: EventEnded, Track: track}:
+	case <-p.ctx.Done():
+	}
+}
+
+// countingStreamer 在音频线程拉取采样时累加已播放的源采样数，
+// 让 UI 无需获取 speaker 锁即可读取播放进度。
+type countingStreamer struct {
+	src beep.Streamer
+	n   *atomic.Int64
+}
+
+func (c *countingStreamer) Stream(samples [][2]float64) (int, bool) {
+	n, ok := c.src.Stream(samples)
+	if n > 0 {
+		c.n.Add(int64(n))
+	}
+	return n, ok
+}
+
+func (c *countingStreamer) Err() error { return c.src.Err() }
+
 func (p *Player) ensureFile(track Track) (string, error) {
+	p.mu.Lock()
+	seq := p.loadSeq
+	p.mu.Unlock()
+	return p.ensureFileWithSeq(track, seq)
+}
+
+// ensureFileWithSeq 在指定播放序号下确保音频文件就绪：下载过程串行执行，
+// 若期间出现更新的播放请求则立即放弃，避免并发写同一个 .part 文件。
+func (p *Player) ensureFileWithSeq(track Track, seq uint64) (string, error) {
+	p.downloadMu.Lock()
+	defer p.downloadMu.Unlock()
 	name := track.Hash
 	if name == "" {
 		name = fmt.Sprintf("w%d-%d", track.WorkID, track.Index)
@@ -532,7 +591,7 @@ func (p *Player) ensureFile(track Track) (string, error) {
 			case <-time.After(time.Duration(attempt) * downloadRetryDelay):
 			}
 		}
-		err := p.downloadOnce(track.URL, tmp)
+		err := p.downloadOnce(track.URL, tmp, seq)
 		if err == nil {
 			p.mu.Lock()
 			p.buffered = 1
@@ -546,6 +605,12 @@ func (p *Player) ensureFile(track Track) (string, error) {
 		lastErr = err
 		if p.ctx.Err() != nil {
 			return "", p.ctx.Err()
+		}
+		p.mu.Lock()
+		superseded := p.loadSeq != seq
+		p.mu.Unlock()
+		if superseded {
+			return "", ErrPlaySuperseded
 		}
 		if errors.Is(err, errDownloadAuth) {
 			break
@@ -563,7 +628,7 @@ func (p *Player) ensureFile(track Track) (string, error) {
 
 // downloadOnce 以断点续传方式尝试一次下载：已存在的 .part 会从末尾继续，
 // 并通过看护定时器在长时间无数据时中断，交由上层重试。
-func (p *Player) downloadOnce(rawURL, tmp string) error {
+func (p *Player) downloadOnce(rawURL, tmp string, seq uint64) error {
 	var offset int64
 	if info, err := os.Stat(tmp); err == nil && info.Size() > 0 {
 		offset = info.Size()
@@ -571,6 +636,17 @@ func (p *Player) downloadOnce(rawURL, tmp string) error {
 
 	ctx, cancel := context.WithCancel(p.ctx)
 	defer cancel()
+	p.mu.Lock()
+	p.loadCancel = cancel
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		// 仅当没有更新的播放请求接管时才清理取消句柄。
+		if p.loadSeq == seq {
+			p.loadCancel = nil
+		}
+		p.mu.Unlock()
+	}()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
