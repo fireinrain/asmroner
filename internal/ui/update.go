@@ -1,14 +1,19 @@
 package ui
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math"
+	"net"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"github.com/fireinrain/asmroner/internal/api"
 	"github.com/fireinrain/asmroner/internal/config"
@@ -16,21 +21,163 @@ import (
 	"github.com/fireinrain/asmroner/internal/selfupdate"
 )
 
+const probeTimeout = 8 * time.Second
+
+type apiProbeMsg struct {
+	seq    int
+	first  bool
+	mirror string
+	err    error
+}
+
+// probeAPICmd 在发起真实数据请求前探测 API 是否可用。
+// first 为 true 表示启动时的首次探测，成功后会自动加载列表。
+func (m *Model) probeAPICmd(first bool) tea.Cmd {
+	client := m.client
+	mirror := m.cfg.MirrorLabel()
+	m.probeSeq++
+	seq := m.probeSeq
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+		defer cancel()
+		_, err := client.ProbeHealth(ctx)
+		return apiProbeMsg{seq: seq, first: first, mirror: mirror, err: err}
+	}
+}
+
+// gateAPI 在 API 连通性尚未确认时先探测，并把后续操作暂存到探测成功后重放。
+// 返回非 nil 命令表示本次操作被拦截，调用方应直接返回该命令。
+func (m *Model) gateAPI(after func() tea.Cmd) tea.Cmd {
+	if m.apiReady {
+		return nil
+	}
+	m.probeAfter = after
+	m.loading = true
+	m.setToast("正在检测 API 连通性…")
+	return m.probeAPICmd(false)
+}
+
+func (m *Model) handleAPIProbe(msg apiProbeMsg) tea.Cmd {
+	if msg.seq != m.probeSeq {
+		return nil
+	}
+	m.loading = false
+	if msg.err != nil {
+		m.apiReady = false
+		m.setupRequired = true
+		m.setupReason = setupReasonUnreachable
+		m.probeAfter = nil
+		m.mode = modeSettings
+		m.lastErr = m.probeFailureHint(msg.err)
+		m.setToast("无法连接 API：" + m.lastErr)
+		return nil
+	}
+	m.apiReady = true
+	m.setupRequired = false
+	m.setupReason = ""
+	m.lastErr = ""
+	m.setStatus("API 连通正常：" + msg.mirror)
+	after := m.probeAfter
+	m.probeAfter = nil
+	if after != nil {
+		return after()
+	}
+	if msg.first {
+		m.mode = modeBrowse
+		m.loading = true
+		return m.loadWorksCmd(m.listSource, m.page)
+	}
+	return nil
+}
+
+func (m *Model) apiHost() string {
+	u, err := url.Parse(m.cfg.BaseURL())
+	if err != nil || u.Host == "" {
+		return m.cfg.BaseURL()
+	}
+	return u.Host
+}
+
+// probeFailureHint 把底层网络错误翻译成用户可操作的中文提示。
+func (m *Model) probeFailureHint(err error) string {
+	if err == nil {
+		return ""
+	}
+	host := m.apiHost()
+	var (
+		dnsErr *net.DNSError
+		apiErr *api.APIError
+		netErr *net.OpError
+	)
+	switch {
+	case errors.As(err, &dnsErr):
+		return "域名解析失败（" + host + "）：请检查网络，或在设置页配置代理后按 t 重试"
+	case errors.As(err, &apiErr):
+		return fmt.Sprintf("API 返回 HTTP %d：镜像地址可能有误或服务暂不可用", apiErr.Status)
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return "连接超时（" + host + " 无响应）：请检查网络，或在设置页配置代理后按 t 重试"
+	case errors.As(err, &netErr):
+		return "无法连接到 " + host + "：请检查网络，或在设置页配置代理后按 t 重试"
+	}
+	text := describeErr(err)
+	if strings.Contains(text, "timeout") || strings.Contains(text, "deadline exceeded") {
+		return "连接超时（" + host + " 无响应）：请检查网络，或在设置页配置代理后按 t 重试"
+	}
+	return text
+}
+
+// noteNetworkFailure 判断错误是否属于网络层失败；是则撤销连通性标记，
+// 使后续操作重新走探测流程。返回 true 表示已判定为网络问题。
+func (m *Model) noteNetworkFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	var (
+		dnsErr *net.DNSError
+		netErr *net.OpError
+	)
+	if errors.As(err, &dnsErr) || errors.As(err, &netErr) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		m.apiReady = false
+		m.setupRequired = true
+		m.setupReason = setupReasonUnreachable
+		return true
+	}
+	return false
+}
+
+// networkFailureToast 生成网络失败提示，引导用户进入设置页处理代理。
+func (m *Model) networkFailureToast(prefix string, err error) {
+	m.setToast(prefix + "：" + m.probeFailureHint(err) + "（按 4 打开设置页）")
+}
+
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
 		m.ensureVisible()
-		return m, nil
+		m.refreshCover()
+		return m, m.ensurePlayingCover()
 	case tickMsg:
 		m.clearToastIfExpired()
 		m.spinner++
 		m.updateSleepTimer()
-		if m.player.Snapshot().State == player.StatePlaying && time.Since(m.lastSaveAt) >= 5*time.Second {
+		snap := m.player.Snapshot()
+		if snap.State == player.StatePlaying && time.Since(m.lastSaveAt) >= 5*time.Second {
 			m.saveCurrentHistory()
 		}
+		if m.nowPlaying {
+			if cmd := m.ensurePlayingCover(); cmd != nil {
+				return m, tea.Batch(tickCmd(), cmd)
+			}
+		}
+		if cmd := m.ensureListCovers(); cmd != nil {
+			return m, tea.Batch(tickCmd(), cmd)
+		}
 		return m, tickCmd()
+	case apiProbeMsg:
+		return m, m.handleAPIProbe(msg)
 	case worksLoadedMsg:
 		return m.handleWorksLoaded(msg)
 	case detailLoadedMsg:
@@ -38,7 +185,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case playlistsLoadedMsg:
 		m.loading = false
 		if msg.err != nil {
-			m.setToast("加载播放列表失败：" + describeErr(msg.err))
+			if m.noteNetworkFailure(msg.err) {
+				m.networkFailureToast("加载播放列表失败", msg.err)
+			} else {
+				m.setToast("加载播放列表失败：" + describeErr(msg.err))
+			}
 			return m, nil
 		}
 		if msg.seq != m.seq {
@@ -55,35 +206,65 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case reviewsLoadedMsg:
 		m.loading = false
 		if msg.err != nil {
-			m.setToast("加载收藏失败：" + describeErr(msg.err))
+			if m.noteNetworkFailure(msg.err) {
+				m.networkFailureToast("加载收藏失败", msg.err)
+			} else {
+				m.setToast("加载收藏失败：" + describeErr(msg.err))
+			}
 			return m, nil
 		}
 		if msg.seq != m.seq {
 			return m, nil
 		}
-		m.works = msg.works
+		m.setWorks(msg.works)
 		m.cursor = 0
 		m.offset = 0
 		m.refreshCover()
 		return m, m.maybeLoadCover()
 	case coverLoadedMsg:
+		if m.npLoadingID == msg.id {
+			m.npLoadingID = 0
+		}
+		delete(m.thumbQueue, msg.id)
 		if msg.err == nil && msg.img != nil {
 			m.covers.Put(msg.id, msg.img)
-			work, ok := m.currentWork()
-			if ok && work.ID == msg.id {
-				m.coverID = msg.id
-				m.coverLines = renderHalfBlocks(msg.img, 34, 12)
+			m.rememberThumb(msg.id, msg.img)
+			m.refreshCover()
+			if snap := m.player.Snapshot(); snap.Track.WorkID == msg.id {
+				m.ensurePlayingCover()
 			}
-			if m.mode == modeDetail && m.detail.ID == msg.id {
-				m.coverID = msg.id
-				m.coverLines = renderHalfBlocks(msg.img, 44, 16)
+		}
+		return m, nil
+	case subtitleLoadedMsg:
+		if msg.seq != m.subtitleSeq {
+			return m, nil
+		}
+		if msg.err != nil {
+			m.subtitle = nil
+			m.setStatus("字幕加载失败，继续播放")
+			return m, nil
+		}
+		if msg.key != m.subtitleKey {
+			return m, nil
+		}
+		m.subtitle = msg.track
+		if msg.track != nil {
+			if m.subtitles == nil {
+				m.subtitles = map[string]*subtitleTrack{}
 			}
+			m.subtitles[msg.key] = msg.track
+		} else {
+			m.setStatus("字幕格式无法识别，继续播放")
 		}
 		return m, nil
 	case loginDoneMsg:
 		m.loading = false
 		if msg.err != nil {
-			m.setToast("登录失败：" + describeErr(msg.err))
+			if m.noteNetworkFailure(msg.err) {
+				m.networkFailureToast("登录失败", msg.err)
+			} else {
+				m.setToast("登录失败：" + describeErr(msg.err))
+			}
 			m.mode = modeLogin
 			return m, nil
 		}
@@ -101,7 +282,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case actionDoneMsg:
 		m.loading = false
 		if msg.err != nil {
-			m.setToast(describeErr(msg.err))
+			if m.noteNetworkFailure(msg.err) {
+				m.networkFailureToast("操作失败", msg.err)
+			} else {
+				m.setToast(describeErr(msg.err))
+			}
 			return m, nil
 		}
 		m.setStatus(msg.message)
@@ -121,6 +306,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, cmd
 	case tea.KeyMsg:
+		if m.filtering {
+			return m.updateFilterInput(msg)
+		}
 		if m.searching {
 			return m.updateSearchInput(msg)
 		}
@@ -137,6 +325,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateLogin(msg)
 		}
 		return m.updateKeys(msg)
+	case tea.MouseMsg:
+		return m.updateMouse(msg)
 	}
 	return m, nil
 }
@@ -144,13 +334,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *Model) handleWorksLoaded(msg worksLoadedMsg) (tea.Model, tea.Cmd) {
 	m.loading = false
 	if msg.err != nil {
-		m.setToast("加载失败：" + describeErr(msg.err))
+		if m.noteNetworkFailure(msg.err) {
+			m.networkFailureToast("加载失败", msg.err)
+		} else {
+			m.setToast("加载失败：" + describeErr(msg.err))
+		}
 		return m, nil
 	}
 	if msg.seq != m.seq {
 		return m, nil
 	}
-	m.works = msg.works
+	m.setWorks(msg.works)
 	m.pagination = msg.pagination
 	if m.page > 0 && int(msg.pagination.CurrentPage) > 0 {
 		m.page = int(msg.pagination.CurrentPage)
@@ -170,7 +364,7 @@ func (m *Model) handleWorksLoaded(msg worksLoadedMsg) (tea.Model, tea.Cmd) {
 		m.storeFailed("记录搜索", err)
 	}
 	ctx, cancel := m.storeCtx()
-	err := m.store.UpsertWorks(ctx, m.works)
+	err := m.store.UpsertWorks(ctx, m.allWorks)
 	cancel()
 	m.storeFailed("缓存作品", err)
 	m.refreshCover()
@@ -181,7 +375,11 @@ func (m *Model) handleDetailLoaded(msg detailLoadedMsg) (tea.Model, tea.Cmd) {
 	m.loading = false
 	m.detailLoading = false
 	if msg.err != nil && msg.work.ID == 0 {
-		m.setToast("加载作品失败：" + describeErr(msg.err))
+		if m.noteNetworkFailure(msg.err) {
+			m.networkFailureToast("加载作品失败", msg.err)
+		} else {
+			m.setToast("加载作品失败：" + describeErr(msg.err))
+		}
 		return m, nil
 	}
 	if msg.seq != m.seq {
@@ -203,6 +401,7 @@ func (m *Model) handleDetailLoaded(msg detailLoadedMsg) (tea.Model, tea.Cmd) {
 	if msg.err != nil {
 		m.setToast("音轨加载失败：" + describeErr(msg.err))
 	}
+	attachSubtitles(m.tracks)
 	m.queue = m.queueFromTracks(msg.work, m.tracks)
 	history, hasHistory := m.loadHistory(msg.work.ID)
 	if !m.autoplay && hasHistory && history.PositionMS > 0 {
@@ -227,9 +426,8 @@ func (m *Model) handleDetailLoaded(msg detailLoadedMsg) (tea.Model, tea.Cmd) {
 		return m, m.playQueueAt(0, 0)
 	}
 	m.autoplay = false
-	if img, ok := m.covers.Get(msg.work.ID); ok {
-		m.coverID = msg.work.ID
-		m.coverLines = renderHalfBlocks(img, 44, 16)
+	if _, ok := m.covers.Get(msg.work.ID); ok {
+		m.refreshCover()
 		return m, nil
 	}
 	return m, m.loadCoverCmd(msg.work.ID)
@@ -275,6 +473,40 @@ func (m *Model) updateSearchInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	var cmd tea.Cmd
 	m.searchInput, cmd = m.searchInput.Update(msg)
+	return m, cmd
+}
+
+// updateFilterInput 处理列表本地筛选：输入即筛选，enter 保留，esc 清除。
+func (m *Model) updateFilterInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.filtering = false
+		m.filterInput.Blur()
+		m.filterInput.SetValue("")
+		m.filter = ""
+		m.applyFilter()
+		return m, nil
+	case "enter":
+		m.filtering = false
+		m.filterInput.Blur()
+		m.filter = strings.TrimSpace(m.filterInput.Value())
+		m.applyFilter()
+		if m.filter != "" {
+			m.setStatus(fmt.Sprintf("已筛选 %d 项：%s", len(m.works), m.filter))
+		}
+		return m, nil
+	case "up":
+		m.moveCursor(-1)
+		return m, m.maybeLoadCover()
+	case "down":
+		m.moveCursor(1)
+		return m, m.maybeLoadCover()
+	}
+	var cmd tea.Cmd
+	m.filterInput, cmd = m.filterInput.Update(msg)
+	m.filter = strings.TrimSpace(m.filterInput.Value())
+	m.cursor = 0
+	m.applyFilter()
 	return m, cmd
 }
 
@@ -361,7 +593,7 @@ func (m *Model) updateLogin(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.loginName.Blur()
 		m.loginPass.Blur()
 		return m, nil
-	case "tab", "shift+tab":
+	case "tab", "shift+tab", "down", "up":
 		if m.loginFocus == 0 {
 			m.loginFocus = 1
 			m.loginName.Blur()
@@ -379,8 +611,14 @@ func (m *Model) updateLogin(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.setToast("请输入用户名与密码")
 			return m, nil
 		}
-		m.loading = true
-		return m, m.loginCmd(name, password)
+		login := func() tea.Cmd {
+			m.loading = true
+			return m.loginCmd(name, password)
+		}
+		if cmd := m.gateAPI(login); cmd != nil {
+			return m, cmd
+		}
+		return m, login()
 	}
 	var cmd tea.Cmd
 	if m.loginFocus == 0 {
@@ -391,6 +629,210 @@ func (m *Model) updateLogin(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
+// updateMouse 处理鼠标事件：滚轮滚动列表、点击选中条目、点击标签切换、点击进度条跳转。
+func (m *Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if m.helpOpen || m.searching || m.commanding || m.prompting || m.filtering {
+		return m, nil
+	}
+	if msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown {
+		delta := 1
+		if msg.Button == tea.MouseButtonWheelUp {
+			delta = -1
+		}
+		return m, m.scrollBy(delta)
+	}
+	if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+		return m, nil
+	}
+	if msg.Y == 0 {
+		if target, ok := m.tabAtX(msg.X); ok {
+			return m, m.openMode(target)
+		}
+		return m, nil
+	}
+	if m.nowPlaying {
+		return m, nil
+	}
+	if msg.Y == m.bodyHeight()+2 {
+		return m, m.seekToX(msg.X)
+	}
+	if msg.Y >= 1 && msg.Y <= m.bodyHeight() {
+		return m, m.clickBody(msg.X, msg.Y)
+	}
+	return m, nil
+}
+
+// scrollBy 让滚轮在所有列表类视图里滚动光标。
+func (m *Model) scrollBy(delta int) tea.Cmd {
+	if m.nowPlaying {
+		m.player.SetVolume(m.player.Volume() + float64(delta)*0.05)
+		return nil
+	}
+	switch m.mode {
+	case modeSettings:
+		m.moveSetting(delta)
+		return nil
+	case modePlaylists:
+		cursor := m.playlistCursor + delta
+		if cursor < 0 {
+			cursor = 0
+		}
+		if cursor >= len(m.playlists) {
+			cursor = len(m.playlists) - 1
+		}
+		m.playlistCursor = cursor
+		return nil
+	case modeDetail:
+		rows := m.listRows()
+		cursor := m.trackCursor + delta
+		if cursor < 0 {
+			cursor = 0
+		}
+		if cursor >= len(m.tracks) {
+			cursor = len(m.tracks) - 1
+		}
+		m.trackCursor = cursor
+		m.trackOffset = clampOffset(m.trackCursor, m.trackOffset, rows)
+		return nil
+	}
+	m.moveCursor(delta)
+	return m.maybeLoadCover()
+}
+
+// tabAtX 根据顶栏点击位置定位标签，用于鼠标切换页面。
+func (m *Model) tabAtX(x int) (mode, bool) {
+	title := lipgloss.NewStyle().Bold(true).Foreground(m.styles.Theme.Accent).Render("♪ asmroner")
+	tabs := []struct {
+		label string
+		mode  mode
+	}{
+		{"浏览", modeBrowse},
+		{"播放列表", modePlaylists},
+		{"收藏", modeReviews},
+		{"设置", modeSettings},
+		{"账户", modeLogin},
+	}
+	cursor := 1 + lipgloss.Width(title) + 1
+	for _, tab := range tabs {
+		w := lipgloss.Width(tab.label) + 2
+		if x >= cursor && x < cursor+w {
+			return tab.mode, true
+		}
+		cursor += w
+	}
+	return 0, false
+}
+
+// openMode 切换到鼠标点中的标签页，复用键盘入口以保持行为一致。
+func (m *Model) openMode(target mode) tea.Cmd {
+	switch target {
+	case modeBrowse:
+		return m.openBrowse()
+	case modePlaylists:
+		return m.openPlaylists()
+	case modeReviews:
+		return m.openReviews()
+	case modeSettings:
+		m.mode = modeSettings
+		if size, err := m.player.CacheSize(); err == nil {
+			m.cacheBytes = size
+		}
+		return nil
+	case modeLogin:
+		m.mode = modeLogin
+		m.loginFocus = 0
+		m.loginName.SetValue(m.cfg.UserName)
+		m.loginPass.SetValue("")
+		m.loginName.Focus()
+		return textinput.Blink
+	}
+	return nil
+}
+
+// clickBody 把主体区域的点击换算成具体条目并选中。
+func (m *Model) clickBody(x, y int) tea.Cmd {
+	// 主体面板占 1 行边框 + 1 行标题，内容首行位于屏幕第 3 行。
+	line := y - 3
+	if line < 0 {
+		return nil
+	}
+	switch m.mode {
+	case modeSettings:
+		rows := m.settingsRows()
+		entries := m.settingsDisplay(rows)
+		index := m.settingOffset + line
+		if m.setupRequired {
+			index -= 3
+		}
+		if index < 0 || index >= len(entries) {
+			return nil
+		}
+		entry := entries[index]
+		if entry.row < 0 {
+			if m.collapsed == nil {
+				m.collapsed = map[string]bool{}
+			}
+			m.collapsed[entry.header] = !m.collapsed[entry.header]
+			return nil
+		}
+		m.settingCursor = entry.row
+		m.clampSettings(len(rows))
+		return m.activateSetting(rows[entry.row])
+	case modePlaylists:
+		index := line
+		if index < 0 || index >= len(m.playlists) {
+			return nil
+		}
+		m.playlistCursor = index
+		return nil
+	case modeDetail:
+		index := m.trackOffset + line
+		if index < 0 || index >= len(m.tracks) {
+			return nil
+		}
+		m.trackCursor = index
+		return nil
+	}
+	index := m.offset + line/m.rowHeight()
+	if index < 0 || index >= len(m.works) {
+		return nil
+	}
+	m.cursor = index
+	m.refreshCover()
+	return m.maybeLoadCover()
+}
+
+// seekToX 把进度条上的点击换算成播放位置。
+func (m *Model) seekToX(x int) tea.Cmd {
+	width := m.width - 2
+	if width < 12 {
+		width = 12
+	}
+	ratio := float64(x-1) / float64(width)
+	if ratio < 0 {
+		ratio = 0
+	}
+	if ratio > 1 {
+		ratio = 1
+	}
+	snap := m.player.Snapshot()
+	duration := snap.Duration
+	if duration <= 0 {
+		duration = time.Duration(m.currentTrackDuration() * float64(time.Second))
+	}
+	if duration <= 0 {
+		m.setStatus("当前没有可跳转的音轨")
+		return nil
+	}
+	target := time.Duration(float64(duration) * ratio)
+	return m.seekTo(target)
+}
+
+func (m *Model) seekTo(target time.Duration) tea.Cmd {
+	delta := target - m.player.Snapshot().Position
+	return m.seekBy(delta)
+}
+
 func (m *Model) updateKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.helpOpen {
 		if msg.String() == "?" || msg.String() == "esc" || msg.String() == "q" {
@@ -399,6 +841,12 @@ func (m *Model) updateKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	key := msg.String()
+	if m.nowPlaying {
+		return m.updateNowPlayingKeys(msg)
+	}
+	if m.mode == modeSettings && (key == "g" || key == "G") {
+		return m.updateSettingsKeys(msg)
+	}
 	switch key {
 	case "ctrl+c":
 		m.saveCurrentHistory()
@@ -410,19 +858,11 @@ func (m *Model) updateKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.helpOpen = true
 		return m, nil
 	case "1":
-		m.mode = modeBrowse
-		return m, nil
+		return m, m.openBrowse()
 	case "2":
-		m.mode = modePlaylists
-		m.loading = true
-		return m, m.loadPlaylistsCmd()
+		return m, m.openPlaylists()
 	case "3":
-		m.mode = modeReviews
-		m.listSource = sourceReviews
-		m.listTitle = "我的收藏"
-		m.loading = true
-		m.page = 1
-		return m, m.loadWorksCmd(sourceReviews, 1)
+		return m, m.openReviews()
 	case "4":
 		m.mode = modeSettings
 		if size, err := m.player.CacheSize(); err == nil {
@@ -458,9 +898,27 @@ func (m *Model) updateKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "p":
 		return m, m.prevTrack()
 	case "left":
-		return m, m.seekBy(-5 * time.Second)
+		if m.mode == modeDetail {
+			return m, m.trackPageBy(-1)
+		}
+		if m.mode == modeSettings {
+			return m, m.cycleThemeSetting(-1)
+		}
+		return m, m.pageBy(-1)
 	case "right":
-		return m, m.seekBy(5 * time.Second)
+		if m.mode == modeDetail {
+			return m, m.trackPageBy(1)
+		}
+		if m.mode == modeSettings {
+			return m, m.cycleThemeSetting(1)
+		}
+		return m, m.pageBy(1)
+	case "v":
+		m.nowPlaying = true
+		m.npCoverID = 0
+		m.npCoverW, m.npCoverH = 0, 0
+		m.npCoverLines = nil
+		return m, m.ensurePlayingCover()
 	case "[":
 		return m, m.seekBy(-30 * time.Second)
 	case "]":
@@ -490,7 +948,11 @@ func (m *Model) updateKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "r":
-		return m, m.refreshCurrent()
+		refresh := func() tea.Cmd { return m.refreshCurrent() }
+		if cmd := m.gateAPI(refresh); cmd != nil {
+			return m, cmd
+		}
+		return m, refresh()
 	case "g":
 		m.cursor = 0
 		m.offset = 0
@@ -511,11 +973,375 @@ func (m *Model) updateKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case modePlaylists:
 		return m.updatePlaylistKeys(msg)
 	case modeSettings:
-		return m, nil
+		return m.updateSettingsKeys(msg)
 	case modeHelp:
 		return m, nil
 	}
 	return m, nil
+}
+
+type settingRow struct {
+	group       string
+	label       string
+	value       string
+	action      string
+	placeholder string
+}
+
+// settingEntry 是设置页的一行展示内容：分组标题或具体设置项。
+type settingEntry struct {
+	header string
+	row    int
+}
+
+// updateNowPlayingKeys 处理播放页按键：方向键跳转与调音量，空格暂停。
+func (m *Model) updateNowPlayingKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc", "v":
+		m.nowPlaying = false
+		return m, nil
+	case " ", "enter":
+		m.player.Toggle()
+		return m, nil
+	case "n":
+		return m, m.nextTrack()
+	case "p":
+		return m, m.prevTrack()
+	case "left":
+		return m, m.seekBy(-5 * time.Second)
+	case "right":
+		return m, m.seekBy(5 * time.Second)
+	case "up", "+", "=":
+		m.player.SetVolume(m.player.Volume() + 0.05)
+		return m, nil
+	case "down", "-":
+		m.player.SetVolume(m.player.Volume() - 0.05)
+		return m, nil
+	case "[":
+		return m, m.seekBy(-30 * time.Second)
+	case "]":
+		return m, m.seekBy(30 * time.Second)
+	case "m":
+		muted := m.player.ToggleMute()
+		if muted {
+			m.setStatus("已静音")
+		} else {
+			m.setStatus("已取消静音")
+		}
+		return m, nil
+	case "q", "ctrl+c":
+		m.saveCurrentHistory()
+		return m, tea.Quit
+	}
+	return m, nil
+}
+
+func (m *Model) settingsRows() []settingRow {
+	mirror := m.cfg.Mirror
+	if strings.TrimSpace(m.cfg.APIBase) != "" {
+		mirror = m.cfg.APIBase
+	}
+	user := "未登录"
+	if m.client.HasToken() {
+		user = m.user.Name
+		if user == "" {
+			user = m.cfg.UserName
+		}
+		if user == "" {
+			user = "已登录"
+		}
+	}
+	cacheLimit := "不限制"
+	if m.player.CacheLimit() > 0 {
+		cacheLimit = config.FormatSize(m.player.CacheLimit())
+	}
+	return []settingRow{
+		{"网络", "镜像站点", mirror, "prompt:mirror", "镜像名（如 asmr-200）或完整 API 地址"},
+		{"网络", "API 地址", m.cfg.BaseURL(), "", ""},
+		{"网络", "代理", m.cfg.Proxy, "prompt:proxy", "http://127.0.0.1:7890 · socks5://… · 留空关闭"},
+		{"网络", "测试连通性", "enter 或 t 检测 API", "probe", ""},
+		{"外观", "主题", ThemeLabel(m.cfg.Theme) + " (" + m.cfg.Theme + ")", "run:theme " + m.nextThemeCommand(), ""},
+		{"外观", "封面显示", map[bool]string{true: "开启", false: "关闭"}[m.coverOn], "run:cover", ""},
+		{"播放", "默认音量", fmt.Sprintf("%.0f%%", m.player.Volume()*100), "prompt:vol", "0-100"},
+		{"播放", "播放倍速", fmt.Sprintf("%.1fx", m.player.Speed()), "prompt:speed", "0.5-2.0"},
+		{"播放", "循环模式", m.repeatLabel(), "run:repeat " + m.nextRepeatCommand(), ""},
+		{"播放", "随机播放", map[bool]string{true: "开启", false: "关闭"}[m.shuffle], "run:shuffle", ""},
+		{"数据", "缓存上限", cacheLimit, "prompt:cache", "512MB / 1GB / 2GB / 0 表示不限制"},
+		{"数据", "音频缓存", config.FormatSize(m.cacheBytes), "clear-cache", ""},
+		{"数据", "数据目录", config.HomeDir(), "", ""},
+		{"数据", "配置文件", configPath(), "", ""},
+		{"数据", "数据库", dbPath(), "", ""},
+		{"账户", "当前用户", user, "", ""},
+		{"关于", "版本", "v" + selfupdate.Version, "", ""},
+	}
+}
+
+// settingsDisplay 把设置行按分组展开成展示序列，分组标题仅在首次出现时插入；
+// 已折叠的分组只保留标题，其余行不进入展示序列。
+func (m *Model) settingsDisplay(rows []settingRow) []settingEntry {
+	entries := make([]settingEntry, 0, len(rows)+4)
+	lastGroup := ""
+	for i, row := range rows {
+		if row.group != lastGroup {
+			entries = append(entries, settingEntry{header: row.group, row: -1})
+			lastGroup = row.group
+		}
+		if m.collapsed[row.group] {
+			continue
+		}
+		entries = append(entries, settingEntry{row: i})
+	}
+	return entries
+}
+
+// displayIndexOf 返回某个设置行在展示序列中的位置。
+func (m *Model) displayIndexOf(entries []settingEntry, rowIdx int) int {
+	for i, entry := range entries {
+		if entry.row == rowIdx {
+			return i
+		}
+	}
+	return -1
+}
+
+func (m *Model) nextThemeCommand() string {
+	return NextTheme(m.cfg.Theme, 1)
+}
+
+// applyTheme 校验并立即应用主题，未知主题时提示可选列表。
+func (m *Model) applyTheme(name string) tea.Cmd {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if _, ok := themes[name]; !ok {
+		m.setToast("未知主题：" + name + " · 可选 " + strings.Join(ThemeNames(), " / "))
+		return nil
+	}
+	m.cfg.Theme = name
+	m.styles = newStyles(name)
+	m.saveConfig()
+	m.setStatus("主题已切换为 " + ThemeLabel(name) + " (" + name + ")")
+	return nil
+}
+
+func (m *Model) nextRepeatCommand() string {
+	switch m.repeat {
+	case repeatOff:
+		return "one"
+	case repeatOne:
+		return "all"
+	default:
+		return "off"
+	}
+}
+
+func (m *Model) settingsVisibleRows() int {
+	visible := m.height - 10
+	if m.setupRequired {
+		visible -= 3
+	}
+	if visible < 3 {
+		visible = 3
+	}
+	return visible
+}
+
+// setupNotice 返回设置页顶部横幅文案，区分首次运行、配置非法与探测失败。
+func (m *Model) setupNotice() string {
+	switch m.setupReason {
+	case setupReasonFirst:
+		return "首次运行：请确认镜像与代理，按 t 检测 API 连通性"
+	case setupReasonInvalid:
+		if len(m.configProblems) > 0 {
+			return "配置存在问题：" + strings.Join(m.configProblems, "；")
+		}
+		return "配置不完整：请确认镜像与代理后按 t 检测连通性"
+	case setupReasonUnreachable:
+		if m.lastErr != "" {
+			return m.lastErr
+		}
+		return "无法连接 API：请检查网络或代理后按 t 重试"
+	default:
+		return "请确认镜像与代理，按 t 检测 API 连通性"
+	}
+}
+
+func (m *Model) clampSettings(rows int) {
+	visible := m.settingsVisibleRows()
+	if m.settingCursor < 0 {
+		m.settingCursor = 0
+	}
+	if m.settingCursor >= rows {
+		m.settingCursor = rows - 1
+	}
+	entries := m.settingsDisplay(m.settingsRows())
+	index := m.displayIndexOf(entries, m.settingCursor)
+	if index < 0 {
+		m.settingOffset = 0
+		return
+	}
+	if index < m.settingOffset {
+		m.settingOffset = index
+	}
+	if index >= m.settingOffset+visible {
+		m.settingOffset = index - visible + 1
+	}
+	maxOffset := len(entries) - visible
+	if maxOffset < 0 {
+		maxOffset = 0
+	}
+	if m.settingOffset > maxOffset {
+		m.settingOffset = maxOffset
+	}
+	if m.settingOffset < 0 {
+		m.settingOffset = 0
+	}
+}
+
+// cycleThemeSetting 在设置页选中主题行时用左右键即时预览切换配色；
+// 其余行不响应左右键，标签切换只保留给 tab。
+func (m *Model) cycleThemeSetting(delta int) tea.Cmd {
+	rows := m.settingsRows()
+	if m.settingCursor < 0 || m.settingCursor >= len(rows) || rows[m.settingCursor].label != "主题" {
+		return nil
+	}
+	return m.applyTheme(NextTheme(m.cfg.Theme, delta))
+}
+
+func (m *Model) updateSettingsKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	rows := m.settingsRows()
+	switch msg.String() {
+	case "j", "down":
+		m.moveSetting(1)
+		return m, nil
+	case "k", "up":
+		m.moveSetting(-1)
+		return m, nil
+	case "g":
+		m.settingOffset = 0
+		m.moveSettingToEdge(false)
+		return m, nil
+	case "G":
+		m.moveSettingToEdge(true)
+		return m, nil
+	case "z":
+		m.toggleSettingGroup()
+		return m, nil
+	case "Z":
+		m.collapsed = map[string]bool{}
+		m.clampSettings(len(rows))
+		return m, nil
+	case "t":
+		return m, m.probeFromSettings()
+	case "c":
+		return m, m.clearAudioCache()
+	case "enter":
+		if m.settingCursor < 0 || m.settingCursor >= len(rows) {
+			return m, nil
+		}
+		return m, m.activateSetting(rows[m.settingCursor])
+	}
+	return m, nil
+}
+
+// moveSetting 在可见设置项之间移动光标，折叠分组的隐藏行会被跳过。
+func (m *Model) moveSetting(delta int) {
+	rows := m.settingsRows()
+	entries := m.settingsDisplay(rows)
+	index := m.displayIndexOf(entries, m.settingCursor)
+	if index < 0 {
+		m.moveSettingToEdge(delta < 0)
+		return
+	}
+	for i := index + delta; i >= 0 && i < len(entries); i += delta {
+		if entries[i].row >= 0 {
+			m.settingCursor = entries[i].row
+			m.clampSettings(len(rows))
+			return
+		}
+	}
+}
+
+// moveSettingToEdge 把光标移到第一个或最后一个可见设置项。
+func (m *Model) moveSettingToEdge(last bool) {
+	rows := m.settingsRows()
+	entries := m.settingsDisplay(rows)
+	if last {
+		for i := len(entries) - 1; i >= 0; i-- {
+			if entries[i].row >= 0 {
+				m.settingCursor = entries[i].row
+				break
+			}
+		}
+	} else {
+		for _, entry := range entries {
+			if entry.row >= 0 {
+				m.settingCursor = entry.row
+				break
+			}
+		}
+	}
+	m.clampSettings(len(rows))
+}
+
+// toggleSettingGroup 折叠或展开光标所在分组；分组被折叠后光标退回最近的可见行。
+func (m *Model) toggleSettingGroup() {
+	rows := m.settingsRows()
+	if m.settingCursor < 0 || m.settingCursor >= len(rows) {
+		return
+	}
+	group := rows[m.settingCursor].group
+	if m.collapsed == nil {
+		m.collapsed = map[string]bool{}
+	}
+	m.collapsed[group] = !m.collapsed[group]
+	entries := m.settingsDisplay(rows)
+	if m.displayIndexOf(entries, m.settingCursor) < 0 {
+		m.moveSettingToEdge(false)
+		return
+	}
+	m.clampSettings(len(rows))
+}
+
+// probeFromSettings 在设置页手动触发连通性检测，成功后自动进入浏览页并加载列表。
+func (m *Model) probeFromSettings() tea.Cmd {
+	m.loading = true
+	m.setToast("正在检测 API 连通性…")
+	m.probeAfter = func() tea.Cmd {
+		m.mode = modeBrowse
+		m.loading = true
+		return m.loadWorksCmd(m.listSource, m.page)
+	}
+	return m.probeAPICmd(false)
+}
+
+func (m *Model) activateSetting(row settingRow) tea.Cmd {
+	switch row.action {
+	case "":
+		m.setStatus(row.label + " 为只读项")
+		return nil
+	case "probe":
+		return m.probeFromSettings()
+	case "clear-cache":
+		return m.clearAudioCache()
+	}
+	if cmd, ok := strings.CutPrefix(row.action, "prompt:"); ok {
+		m.openPrompt("setting:"+cmd, row.placeholder)
+		m.promptInput.SetValue(row.value)
+		return textinput.Blink
+	}
+	if cmd, ok := strings.CutPrefix(row.action, "run:"); ok {
+		return m.runCommand(cmd)
+	}
+	return nil
+}
+
+func (m *Model) clearAudioCache() tea.Cmd {
+	if err := m.player.ClearCache(); err != nil {
+		m.setToast("清理缓存失败：" + describeErr(err))
+		return nil
+	}
+	m.cacheBytes = 0
+	m.setStatus("缓存已清理")
+	return nil
 }
 
 func (m *Model) seekBy(delta time.Duration) tea.Cmd {
@@ -553,30 +1379,151 @@ func (m *Model) updateSleepTimer() {
 func (m *Model) cycleTab(delta int) tea.Cmd {
 	tabs := []mode{modeBrowse, modePlaylists, modeReviews, modeSettings, modeLogin}
 	index := 0
+	current := m.mode
+	if current == modePlaylistWorks {
+		current = modePlaylists
+	}
 	for i, tab := range tabs {
-		if tab == m.mode {
+		if tab == current {
 			index = i
 		}
 	}
 	index = (index + delta + len(tabs)) % len(tabs)
-	m.mode = tabs[index]
-	switch m.mode {
-	case modePlaylists:
+	target := tabs[index]
+	open := func() tea.Cmd {
+		m.mode = target
+		switch target {
+		case modeBrowse:
+			if len(m.works) == 0 {
+				m.loading = true
+				return m.loadWorksCmd(m.listSource, m.page)
+			}
+		case modePlaylists:
+			m.loading = true
+			return m.loadPlaylistsCmd()
+		case modeReviews:
+			m.listSource = sourceReviews
+			m.listTitle = "我的收藏"
+			m.loading = true
+			m.page = 1
+			return m.loadWorksCmd(sourceReviews, 1)
+		case modeLogin:
+			m.loginFocus = 0
+			m.loginName.SetValue(m.cfg.UserName)
+			m.loginName.Focus()
+			return textinput.Blink
+		}
+		return nil
+	}
+	switch target {
+	case modeBrowse, modePlaylists, modeReviews:
+		if cmd := m.gateAPI(open); cmd != nil {
+			return cmd
+		}
+	}
+	return open()
+}
+
+// openBrowse 切换到浏览页；若 API 连通性未确认则先探测，成功后自动进入。
+func (m *Model) openBrowse() tea.Cmd {
+	open := func() tea.Cmd {
+		m.mode = modeBrowse
+		if len(m.works) == 0 {
+			m.loading = true
+			return m.loadWorksCmd(m.listSource, m.page)
+		}
+		return nil
+	}
+	if cmd := m.gateAPI(open); cmd != nil {
+		return cmd
+	}
+	return open()
+}
+
+// openPlaylists 切换到播放列表页；若 API 连通性未确认则先探测。
+func (m *Model) openPlaylists() tea.Cmd {
+	open := func() tea.Cmd {
+		m.mode = modePlaylists
 		m.loading = true
 		return m.loadPlaylistsCmd()
-	case modeReviews:
+	}
+	if cmd := m.gateAPI(open); cmd != nil {
+		return cmd
+	}
+	return open()
+}
+
+// openReviews 切换到收藏页；若 API 连通性未确认则先探测。
+func (m *Model) openReviews() tea.Cmd {
+	open := func() tea.Cmd {
+		m.mode = modeReviews
 		m.listSource = sourceReviews
 		m.listTitle = "我的收藏"
 		m.loading = true
 		m.page = 1
 		return m.loadWorksCmd(sourceReviews, 1)
-	case modeLogin:
-		m.loginFocus = 0
-		m.loginName.SetValue(m.cfg.UserName)
-		m.loginName.Focus()
-		return textinput.Blink
 	}
+	if cmd := m.gateAPI(open); cmd != nil {
+		return cmd
+	}
+	return open()
+}
+
+// listNetworkKeys 列出列表页中会立刻发起 API 请求的按键。
+func listNetworkKeys(key string) bool {
+	switch key {
+	case "enter", "P", "a", "s", "S", "l", "x", "ctrl+left", "ctrl+right":
+		return true
+	}
+	return false
+}
+
+// pageBy 翻到上一页或下一页；无更多页时只给出提示，不发起请求。
+func (m *Model) pageBy(delta int) tea.Cmd {
+	if m.mode == modePlaylists {
+		m.setStatus("播放列表不分页")
+		return nil
+	}
+	if delta > 0 {
+		if !m.pagination.HasNext() {
+			m.setStatus("已是最后一页")
+			return nil
+		}
+		m.loading = true
+		return m.loadWorksCmd(m.listSource, m.page+1)
+	}
+	if m.page <= 1 {
+		m.setStatus("已是第一页")
+		return nil
+	}
+	m.loading = true
+	return m.loadWorksCmd(m.listSource, m.page-1)
+}
+
+func (m *Model) trackPageBy(delta int) tea.Cmd {
+	page := m.trackRows()
+	cursor := m.trackCursor + delta*page
+	if cursor < 0 {
+		cursor = 0
+	}
+	if cursor >= len(m.tracks) {
+		cursor = len(m.tracks) - 1
+	}
+	if cursor < 0 {
+		cursor = 0
+	}
+	m.trackCursor = cursor
+	m.trackOffset = clampOffset(cursor, m.trackOffset, page)
 	return nil
+}
+
+// trackRows 返回详情页音轨面板可同时显示的行数。
+func (m *Model) trackRows() int {
+	rows := m.bodyHeight() - 3
+	if rows < 1 {
+		rows = 1
+	}
+	return rows
 }
 
 func (m *Model) updateListKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -585,7 +1532,22 @@ func (m *Model) updateListKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.mode == modeDetail {
 		return m.updateDetailKeys(msg)
 	}
+	if !m.apiReady && listNetworkKeys(key) {
+		pending := msg
+		return m, m.gateAPI(func() tea.Cmd {
+			_, cmd := m.Update(pending)
+			return cmd
+		})
+	}
 	switch key {
+	case "esc":
+		if m.filter != "" {
+			m.filter = ""
+			m.filterInput.SetValue("")
+			m.applyFilter()
+			m.setStatus("已清除筛选")
+		}
+		return m, nil
 	case "j", "down", "ctrl+n":
 		m.moveCursor(1)
 		return m, m.maybeLoadCover()
@@ -645,6 +1607,15 @@ func (m *Model) updateListKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.cycleProgress(work)
 	case "s":
 		return m, m.applySort(m.sortIdx + 1)
+	case "F":
+		m.filtering = true
+		m.filterInput.SetValue(m.filter)
+		m.filterInput.CursorEnd()
+		m.filterInput.Focus()
+		return m, textinput.Blink
+	case "J":
+		m.openPrompt("jump", "输入编号前缀，如 RJ0123")
+		return m, textinput.Blink
 	case "S":
 		if m.query.Sort == api.SortDesc {
 			m.query.Sort = api.SortAsc
@@ -654,15 +1625,9 @@ func (m *Model) updateListKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.loading = true
 		return m, m.loadWorksCmd(m.listSource, m.page)
 	case "ctrl+right":
-		if m.pagination.HasNext() {
-			m.loading = true
-			return m, m.loadWorksCmd(m.listSource, m.page+1)
-		}
+		return m, m.pageBy(1)
 	case "ctrl+left":
-		if m.page > 1 {
-			m.loading = true
-			return m, m.loadWorksCmd(m.listSource, m.page-1)
-		}
+		return m, m.pageBy(-1)
 	case "x":
 		if m.mode == modePlaylistWorks {
 			work, ok := m.currentWork()
@@ -703,6 +1668,16 @@ func (m *Model) updateListKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (m *Model) updateDetailKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
+	if !m.apiReady {
+		switch key {
+		case "a", "l":
+			pending := msg
+			return m, m.gateAPI(func() tea.Cmd {
+				_, cmd := m.Update(pending)
+				return cmd
+			})
+		}
+	}
 	rows := m.listRows()
 	switch key {
 	case "esc", "b":
@@ -786,6 +1761,16 @@ func (m *Model) updateDetailKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) updatePlaylistKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if !m.apiReady {
+		switch msg.String() {
+		case "enter", "L", "R":
+			pending := msg
+			return m, m.gateAPI(func() tea.Cmd {
+				_, cmd := m.Update(pending)
+				return cmd
+			})
+		}
+	}
 	switch msg.String() {
 	case "j", "down":
 		if m.playlistCursor < len(m.playlists)-1 {
@@ -870,11 +1855,10 @@ func (m *Model) cycleProgress(work api.Work) tea.Cmd {
 	next := current.Next()
 	progress := next
 	m.setStatus("收听状态 → " + next.Label())
-	for i := range m.works {
-		if m.works[i].ID == work.ID {
-			m.works[i].Progress = &progress
-		}
-	}
+	m.patchWorks(work.ID, func(w *api.Work) {
+		p := progress
+		w.Progress = &p
+	})
 	if m.detail.ID == work.ID {
 		m.detail.Progress = &progress
 	}
@@ -889,7 +1873,22 @@ func (m *Model) openPrompt(action, placeholder string) {
 	m.promptInput.Focus()
 }
 
+// promptNetworkActions 列出提交后会立刻发起 API 请求的输入框动作。
+var promptNetworkActions = map[string]bool{
+	"rating":          true,
+	"create-playlist": true,
+	"delete-playlist": true,
+	"delete-review":   true,
+	"goto":            true,
+}
+
 func (m *Model) applyPrompt(action, value string) tea.Cmd {
+	if cmd, ok := strings.CutPrefix(action, "setting:"); ok {
+		return m.runCommand(strings.TrimSpace(cmd + " " + value))
+	}
+	if promptNetworkActions[action] && !m.apiReady {
+		return m.gateAPI(func() tea.Cmd { return m.applyPrompt(action, value) })
+	}
 	switch action {
 	case "rating":
 		rating, err := strconv.Atoi(value)
@@ -906,11 +1905,10 @@ func (m *Model) applyPrompt(action, value string) tea.Cmd {
 			return nil
 		}
 		rating8 := uint8(rating)
-		for i := range m.works {
-			if m.works[i].ID == work.ID {
-				m.works[i].UserRating = &rating8
-			}
-		}
+		m.patchWorks(work.ID, func(w *api.Work) {
+			r := rating8
+			w.UserRating = &r
+		})
 		if m.detail.ID == work.ID {
 			m.detail.UserRating = &rating8
 		}
@@ -1008,6 +2006,22 @@ func (m *Model) applyPrompt(action, value string) tea.Cmd {
 		m.loading = true
 		m.autoplay = false
 		return m.loadDetailCmd(id)
+	case "jump":
+		prefix := strings.ToLower(strings.TrimSpace(value))
+		if prefix == "" {
+			return nil
+		}
+		for i, work := range m.works {
+			if strings.Contains(strings.ToLower(api.FormatWorkID(work.ID)), prefix) {
+				m.cursor = i
+				m.ensureVisible()
+				m.refreshCover()
+				m.setStatus("已定位到 " + api.FormatWorkID(work.ID))
+				return m.maybeLoadCover()
+			}
+		}
+		m.setToast("当前列表中未找到编号包含 " + prefix + " 的作品")
+		return nil
 	}
 	return nil
 }
@@ -1030,6 +2044,20 @@ func (m *Model) refreshCurrent() tea.Cmd {
 	return m.loadWorksCmd(m.listSource, m.page)
 }
 
+// networkCommands 列出会立刻发起 API 请求的命令，用于在连通性未确认前拦截。
+var networkCommands = map[string]bool{
+	"sort":      true,
+	"order":     true,
+	"page":      true,
+	"tag":       true,
+	"circle":    true,
+	"va":        true,
+	"popular":   true,
+	"neighbors": true,
+	"similar":   true,
+	"vote":      true,
+}
+
 func (m *Model) runCommand(line string) tea.Cmd {
 	fields := strings.Fields(line)
 	if len(fields) == 0 {
@@ -1037,6 +2065,9 @@ func (m *Model) runCommand(line string) tea.Cmd {
 	}
 	command := strings.ToLower(fields[0])
 	rest := strings.Join(fields[1:], " ")
+	if networkCommands[command] && !m.apiReady {
+		return m.gateAPI(func() tea.Cmd { return m.runCommand(line) })
+	}
 	switch command {
 	case "q", "quit", "exit":
 		m.saveCurrentHistory()
@@ -1119,21 +2150,27 @@ func (m *Model) runCommand(line string) tea.Cmd {
 		m.setStatus(fmt.Sprintf("倍速 %.1fx", value))
 	case "filter", "search":
 		if rest == "" {
-			m.setToast("请输入搜索内容")
+			m.filter = ""
+			m.applyFilter()
+			m.setStatus("已清除筛选")
 			return nil
 		}
 		m.mode = modeBrowse
 		m.loading = true
 		return m.startSearch(rest)
 	case "theme":
-		if _, ok := themes[rest]; !ok {
-			m.setToast("主题可选 dark / light")
+		switch strings.ToLower(rest) {
+		case "":
+			m.setStatus("当前主题：" + ThemeLabel(m.cfg.Theme) + " · 可选 " + strings.Join(ThemeNames(), " / "))
 			return nil
+		case "next", "prev":
+			delta := 1
+			if strings.ToLower(rest) == "prev" {
+				delta = -1
+			}
+			return m.applyTheme(NextTheme(m.cfg.Theme, delta))
 		}
-		m.cfg.Theme = rest
-		m.styles = newStyles(rest)
-		m.saveConfig()
-		m.setStatus("主题已切换为 " + rest)
+		return m.applyTheme(rest)
 	case "mirror":
 		if rest == "" {
 			m.setStatus("当前镜像：" + m.cfg.MirrorLabel())
@@ -1154,15 +2191,25 @@ func (m *Model) runCommand(line string) tea.Cmd {
 			return nil
 		}
 		m.setStatus("镜像已切换为 " + m.cfg.MirrorLabel())
+		m.apiReady = false
 		m.loading = true
-		return m.loadWorksCmd(m.listSource, 1)
-	case "proxy":
-		switch rest {
-		case "", "off", "none":
-			m.cfg.Proxy = ""
-		default:
-			m.cfg.Proxy = rest
+		m.setToast("镜像已切换，正在检测连通性…")
+		m.probeAfter = func() tea.Cmd {
+			m.page = 1
+			m.loading = true
+			return m.loadWorksCmd(m.listSource, 1)
 		}
+		return m.probeAPICmd(false)
+	case "proxy":
+		proxy := strings.TrimSpace(rest)
+		if proxy == "off" || proxy == "none" {
+			proxy = ""
+		}
+		if problem := config.ProxyProblem(proxy); problem != "" {
+			m.setToast(problem)
+			return nil
+		}
+		m.cfg.Proxy = proxy
 		m.saveConfig()
 		if err := m.rebuildClient(); err != nil {
 			m.setToast("设置代理失败：" + describeErr(err))
@@ -1173,6 +2220,14 @@ func (m *Model) runCommand(line string) tea.Cmd {
 		} else {
 			m.setStatus("代理已设置为 " + m.cfg.Proxy)
 		}
+		m.apiReady = false
+		m.loading = true
+		m.setToast("代理已更新，正在检测连通性…")
+		m.probeAfter = func() tea.Cmd {
+			m.loading = true
+			return m.loadWorksCmd(m.listSource, m.page)
+		}
+		return m.probeAPICmd(false)
 	case "cover":
 		switch rest {
 		case "on":

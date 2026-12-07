@@ -31,7 +31,9 @@ func newTestModel(t *testing.T) *Model {
 		}
 	})
 	p := player.New(client, filepath.Join(t.TempDir(), "cache"))
-	return New(cfg, client, st, p)
+	m := New(cfg, client, st, p)
+	m.apiReady = true
+	return m
 }
 
 func sampleWorks() []api.Work {
@@ -164,5 +166,38 @@ func TestProgressBarWidth(t *testing.T) {
 	bar := m.progressBar(20)
 	if bar == "" {
 		t.Fatal("progress bar should render")
+	}
+}
+
+func TestViewRenderSettingsInteractive(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m.Update(keyMsg("4"))
+	m.settingCursor = 2
+	view := m.View()
+	lines := strings.Split(view, "\n")
+	if len(lines) != 40 {
+		t.Fatalf("settings view height = %d, want 40", len(lines))
+	}
+	if !strings.Contains(view, "代理") || !strings.Contains(view, "测试连通性") {
+		t.Fatal("设置页应包含可修改项与连通性测试项")
+	}
+	if !strings.Contains(view, "enter 修改") {
+		t.Fatal("设置页应展示操作提示")
+	}
+}
+
+func TestViewRenderSettingsSetupNotice(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m.SetSetupRequired(true)
+	m.mode = modeSettings
+	view := m.View()
+	if !strings.Contains(view, "首次运行") {
+		t.Fatal("首次运行时应展示配置引导")
+	}
+	lines := strings.Split(view, "\n")
+	if len(lines) != 40 {
+		t.Fatalf("settings view height = %d, want 40", len(lines))
 	}
 }

@@ -1,11 +1,15 @@
 package ui
 
 import (
+	"sort"
+	"strings"
+
 	"github.com/charmbracelet/lipgloss"
 )
 
 type Theme struct {
 	Name        string
+	Label       string
 	Accent      lipgloss.Color
 	AccentDim   lipgloss.Color
 	Muted       lipgloss.Color
@@ -22,6 +26,7 @@ type Theme struct {
 var themes = map[string]Theme{
 	"dark": {
 		Name:        "dark",
+		Label:       "暗夜紫",
 		Accent:      lipgloss.Color("#7D56F4"),
 		AccentDim:   lipgloss.Color("#5B3FB0"),
 		Muted:       lipgloss.Color("#6C6C7A"),
@@ -36,6 +41,7 @@ var themes = map[string]Theme{
 	},
 	"light": {
 		Name:        "light",
+		Label:       "晨雾白",
 		Accent:      lipgloss.Color("#5B3FB0"),
 		AccentDim:   lipgloss.Color("#7D56F4"),
 		Muted:       lipgloss.Color("#8A8A99"),
@@ -48,10 +54,142 @@ var themes = map[string]Theme{
 		SelectBg:    lipgloss.Color("#EDEDF5"),
 		HeaderBg:    lipgloss.Color("#F2F2F7"),
 	},
+	"nord": {
+		Name:        "nord",
+		Label:       "北境蓝",
+		Accent:      lipgloss.Color("#88C0D0"),
+		AccentDim:   lipgloss.Color("#5E81AC"),
+		Muted:       lipgloss.Color("#616E88"),
+		Text:        lipgloss.Color("#ECEFF4"),
+		Success:     lipgloss.Color("#A3BE8C"),
+		Warning:     lipgloss.Color("#EBCB8B"),
+		Danger:      lipgloss.Color("#BF616A"),
+		Border:      lipgloss.Color("#434C5E"),
+		BorderFocus: lipgloss.Color("#88C0D0"),
+		SelectBg:    lipgloss.Color("#3B4252"),
+		HeaderBg:    lipgloss.Color("#272C36"),
+	},
+	"dracula": {
+		Name:        "dracula",
+		Label:       "德古拉",
+		Accent:      lipgloss.Color("#BD93F9"),
+		AccentDim:   lipgloss.Color("#6272A4"),
+		Muted:       lipgloss.Color("#6272A4"),
+		Text:        lipgloss.Color("#F8F8F2"),
+		Success:     lipgloss.Color("#50FA7B"),
+		Warning:     lipgloss.Color("#F1FA8C"),
+		Danger:      lipgloss.Color("#FF5555"),
+		Border:      lipgloss.Color("#44475A"),
+		BorderFocus: lipgloss.Color("#BD93F9"),
+		SelectBg:    lipgloss.Color("#44475A"),
+		HeaderBg:    lipgloss.Color("#21222C"),
+	},
+	"gruvbox": {
+		Name:        "gruvbox",
+		Label:       "暖沙棕",
+		Accent:      lipgloss.Color("#83A598"),
+		AccentDim:   lipgloss.Color("#458588"),
+		Muted:       lipgloss.Color("#928374"),
+		Text:        lipgloss.Color("#EBDBB2"),
+		Success:     lipgloss.Color("#B8BB26"),
+		Warning:     lipgloss.Color("#FABD2F"),
+		Danger:      lipgloss.Color("#FB4934"),
+		Border:      lipgloss.Color("#3C3836"),
+		BorderFocus: lipgloss.Color("#83A598"),
+		SelectBg:    lipgloss.Color("#3C3836"),
+		HeaderBg:    lipgloss.Color("#1D2021"),
+	},
+	"tokyo": {
+		Name:        "tokyo",
+		Label:       "东京夜",
+		Accent:      lipgloss.Color("#7AA2F7"),
+		AccentDim:   lipgloss.Color("#3D59A1"),
+		Muted:       lipgloss.Color("#565F89"),
+		Text:        lipgloss.Color("#C0CAF5"),
+		Success:     lipgloss.Color("#9ECE6A"),
+		Warning:     lipgloss.Color("#E0AF68"),
+		Danger:      lipgloss.Color("#F7768E"),
+		Border:      lipgloss.Color("#292E42"),
+		BorderFocus: lipgloss.Color("#7AA2F7"),
+		SelectBg:    lipgloss.Color("#292E42"),
+		HeaderBg:    lipgloss.Color("#16161E"),
+	},
+	"catppuccin": {
+		Name:        "catppuccin",
+		Label:       "猫猫浅紫",
+		Accent:      lipgloss.Color("#89B4FA"),
+		AccentDim:   lipgloss.Color("#7287FD"),
+		Muted:       lipgloss.Color("#6C7086"),
+		Text:        lipgloss.Color("#CDD6F4"),
+		Success:     lipgloss.Color("#A6E3A1"),
+		Warning:     lipgloss.Color("#F9E2AF"),
+		Danger:      lipgloss.Color("#F38BA8"),
+		Border:      lipgloss.Color("#45475A"),
+		BorderFocus: lipgloss.Color("#89B4FA"),
+		SelectBg:    lipgloss.Color("#313244"),
+		HeaderBg:    lipgloss.Color("#1E1E2E"),
+	},
+	"solarized": {
+		Name:        "solarized",
+		Label:       "日光青",
+		Accent:      lipgloss.Color("#268BD2"),
+		AccentDim:   lipgloss.Color("#2AA198"),
+		Muted:       lipgloss.Color("#586E75"),
+		Text:        lipgloss.Color("#93A1A1"),
+		Success:     lipgloss.Color("#859900"),
+		Warning:     lipgloss.Color("#B58900"),
+		Danger:      lipgloss.Color("#DC322F"),
+		Border:      lipgloss.Color("#073642"),
+		BorderFocus: lipgloss.Color("#268BD2"),
+		SelectBg:    lipgloss.Color("#073642"),
+		HeaderBg:    lipgloss.Color("#002B36"),
+	},
+}
+
+// ThemeNames 返回按字母序排列的主题名，用于设置页循环切换与命令补全。
+func ThemeNames() []string {
+	names := make([]string, 0, len(themes))
+	for name := range themes {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// themeOrder 是设置页与 theme 命令循环切换时使用的展示顺序。
+var themeOrder = []string{"dark", "light", "nord", "dracula", "gruvbox", "tokyo", "catppuccin", "solarized"}
+
+// NextTheme 在展示顺序中前后移动 delta 步，返回目标主题名。
+func NextTheme(current string, delta int) string {
+	current = strings.ToLower(strings.TrimSpace(current))
+	idx := 0
+	for i, name := range themeOrder {
+		if name == current {
+			idx = i
+			break
+		}
+	}
+	n := len(themeOrder)
+	idx = (idx + delta%n + n) % n
+	return themeOrder[idx]
+}
+
+// ThemeLabel 返回主题的中文展示名，未知主题回退到原始名。
+func ThemeLabel(name string) string {
+	if t, ok := themes[strings.ToLower(name)]; ok {
+		return t.Label
+	}
+	return name
+}
+
+// IsValidTheme 判断主题名是否存在，供命令行参数校验使用。
+func IsValidTheme(name string) bool {
+	_, ok := themes[strings.ToLower(strings.TrimSpace(name))]
+	return ok
 }
 
 func themeByName(name string) Theme {
-	if t, ok := themes[name]; ok {
+	if t, ok := themes[strings.ToLower(strings.TrimSpace(name))]; ok {
 		return t
 	}
 	return themes["dark"]

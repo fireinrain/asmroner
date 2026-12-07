@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -28,6 +29,9 @@ type Config struct {
 	PageSize    int     `toml:"page_size"`
 	DownloadDir string  `toml:"download_dir"`
 	CacheMax    string  `toml:"cache_max_size"`
+
+	// ignoredProxy 记录加载时被丢弃的非法代理，仅用于启动提示，不参与序列化。
+	ignoredProxy string
 }
 
 func Default() Config {
@@ -112,6 +116,12 @@ func CacheDir() string { return filepath.Join(HomeDir(), "cache") }
 
 func ConfigPath() string { return filepath.Join(ConfigDir(), "config.toml") }
 
+// Exists 报告配置文件是否已经创建（用于判断是否首次运行）。
+func Exists() bool {
+	_, err := os.Stat(ConfigPath())
+	return err == nil
+}
+
 func DBPath() string { return filepath.Join(DataDir(), "asmroner.db") }
 
 func LogPath() string { return filepath.Join(StateDir(), "asmroner.log") }
@@ -130,6 +140,7 @@ func Load() (Config, error) {
 		return cfg, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	cfg.normalize()
+	cfg.sanitizeProxy()
 	return cfg, nil
 }
 
@@ -155,6 +166,67 @@ func (c *Config) normalize() {
 	if _, ok := ParseSize(c.CacheMax); !ok {
 		c.CacheMax = DefaultCacheMax
 	}
+}
+
+// Validate 检查配置是否足以发起 API 请求，返回问题列表（为空表示通过）。
+// 只做“最小可用性”校验：API 地址可解析、代理协议受支持。
+func (c Config) Validate() []string {
+	var problems []string
+	base := strings.TrimSpace(c.BaseURL())
+	if base == "" {
+		problems = append(problems, "API 地址为空")
+	} else if u, err := url.Parse(base); err != nil {
+		problems = append(problems, "API 地址无法解析："+base)
+	} else if u.Host == "" {
+		problems = append(problems, "API 地址缺少主机名："+base)
+	} else if u.Scheme != "http" && u.Scheme != "https" {
+		problems = append(problems, "API 地址协议仅支持 http/https："+base)
+	}
+	if c.ignoredProxy != "" {
+		problems = append(problems, c.ProxyWarning())
+	}
+	if problem := ProxyProblem(c.Proxy); problem != "" {
+		problems = append(problems, problem)
+	}
+	return problems
+}
+
+// ProxyProblem 返回代理地址的问题描述，空字符串表示可用。
+func ProxyProblem(proxy string) string {
+	proxy = strings.TrimSpace(proxy)
+	if proxy == "" {
+		return ""
+	}
+	raw := proxy
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "代理地址无效：" + proxy
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+		return ""
+	}
+	return "代理协议仅支持 http/https/socks5/socks5h：" + proxy
+}
+
+// sanitizeProxy 丢弃非法代理，避免下次启动因客户端初始化失败而无法进入界面。
+func (c *Config) sanitizeProxy() {
+	c.Proxy = strings.TrimSpace(c.Proxy)
+	if problem := ProxyProblem(c.Proxy); problem != "" {
+		c.ignoredProxy = c.Proxy
+		c.Proxy = ""
+	}
+}
+
+// ProxyWarning 返回加载时被忽略的非法代理，供启动提示使用。
+func (c Config) ProxyWarning() string {
+	if c.ignoredProxy == "" {
+		return ""
+	}
+	return "已忽略非法代理 " + c.ignoredProxy + "（请在设置页重新填写）"
 }
 
 // CacheMaxBytes 返回缓存体积上限（字节）。0 表示不限制。

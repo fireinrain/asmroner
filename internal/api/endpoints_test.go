@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -179,5 +180,24 @@ func TestHealth(t *testing.T) {
 	}
 	if health.Status != "OK" {
 		t.Fatalf("status = %q", health.Status)
+	}
+}
+
+func TestProbeHealthSingleAttempt(t *testing.T) {
+	var calls int
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	_, err := client.ProbeHealth(context.Background())
+	if err == nil {
+		t.Fatal("探测失败应返回错误")
+	}
+	if calls != 1 {
+		t.Fatalf("calls = %d，期望只尝试一次", calls)
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusInternalServerError {
+		t.Fatalf("err = %v，期望 APIError 500", err)
 	}
 }

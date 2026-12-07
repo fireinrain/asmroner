@@ -1,8 +1,13 @@
 package ui
 
 import (
+	"context"
+	"errors"
+	"image"
+	"net"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -138,6 +143,68 @@ func TestUpdateCommandPalette(t *testing.T) {
 	}
 }
 
+func TestUpdateThemeCommand(t *testing.T) {
+	m := loadedBrowseModel(t)
+	m.Update(keyMsg(":"))
+	m.commandInput.SetValue("theme nord")
+	if _, cmd := m.Update(keyMsg("enter")); cmd != nil {
+		t.Fatal("切换主题不应产生异步命令")
+	}
+	if m.cfg.Theme != "nord" {
+		t.Fatalf("主题 = %q，期望 nord", m.cfg.Theme)
+	}
+	if m.styles.Theme.Name != "nord" {
+		t.Fatalf("样式未应用，得到 %q", m.styles.Theme.Name)
+	}
+}
+
+func TestUpdateThemeUnknown(t *testing.T) {
+	m := loadedBrowseModel(t)
+	before := m.cfg.Theme
+	m.Update(keyMsg(":"))
+	m.commandInput.SetValue("theme neon")
+	if _, cmd := m.Update(keyMsg("enter")); cmd != nil {
+		t.Fatal("未知主题不应产生异步命令")
+	}
+	if m.cfg.Theme != before {
+		t.Fatalf("未知主题不应改写配置，得到 %q", m.cfg.Theme)
+	}
+	if !strings.Contains(m.toast, "未知主题") {
+		t.Fatalf("toast = %q，期望提示未知主题", m.toast)
+	}
+}
+
+func TestThemeCycleOrder(t *testing.T) {
+	names := ThemeNames()
+	if len(names) < 4 {
+		t.Fatalf("主题数量 = %d，期望至少 4 个", len(names))
+	}
+	next := NextTheme("dark", 1)
+	if next == "dark" {
+		t.Fatal("循环切换应前进到另一个主题")
+	}
+	if got := NextTheme(next, -1); got != "dark" {
+		t.Fatalf("回退一步 = %q，期望 dark", got)
+	}
+	if got := NextTheme("dark", len(themeOrder)); got != "dark" {
+		t.Fatalf("整圈循环 = %q，期望回到 dark", got)
+	}
+}
+
+func TestCoverFitCells(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 300, 300))
+	if w, h := coverFitCells(img, 40, 14); w != 28 || h != 14 {
+		t.Fatalf("正方形封面 = %dx%d，期望 28x14", w, h)
+	}
+	wide := image.NewRGBA(image.Rect(0, 0, 600, 200))
+	if w, h := coverFitCells(wide, 40, 14); w != 40 || h != 7 {
+		t.Fatalf("宽幅封面 = %dx%d，期望 40x7", w, h)
+	}
+	if w, h := coverFitCells(nil, 40, 14); w != 0 || h != 0 {
+		t.Fatalf("空图片 = %dx%d，期望 0x0", w, h)
+	}
+}
+
 func TestUpdateHelpOverlay(t *testing.T) {
 	m := loadedBrowseModel(t)
 	m.Update(keyMsg("?"))
@@ -159,5 +226,538 @@ func TestUpdateTabSwitching(t *testing.T) {
 	m.Update(keyMsg("shift+tab"))
 	if m.mode != modeBrowse {
 		t.Fatalf("shift+tab 后 mode = %v，期望浏览页", m.mode)
+	}
+}
+
+func TestUpdateSettingsCursorNavigation(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
+	m.Update(keyMsg("4"))
+	if m.mode != modeSettings {
+		t.Fatalf("mode = %v，期望设置页", m.mode)
+	}
+	rows := len(m.settingsRows())
+	m.Update(keyMsg("j"))
+	if m.settingCursor != 1 {
+		t.Fatalf("settingCursor = %d，期望 1", m.settingCursor)
+	}
+	m.Update(keyMsg("G"))
+	if m.settingCursor != rows-1 {
+		t.Fatalf("settingCursor = %d，期望 %d", m.settingCursor, rows-1)
+	}
+	m.Update(keyMsg("g"))
+	if m.settingCursor != 0 {
+		t.Fatalf("settingCursor = %d，期望 0", m.settingCursor)
+	}
+}
+
+func TestUpdateSettingsThemeArrowCycle(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
+	m.Update(keyMsg("4"))
+	rows := m.settingsRows()
+	themeIdx := -1
+	for i, row := range rows {
+		if row.label == "主题" {
+			themeIdx = i
+			break
+		}
+	}
+	if themeIdx < 0 {
+		t.Fatal("设置页缺少主题行")
+	}
+	m.settingCursor = themeIdx
+	before := m.cfg.Theme
+	m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	if m.cfg.Theme == before {
+		t.Fatalf("右键应切换主题，仍为 %q", m.cfg.Theme)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	if m.cfg.Theme != before {
+		t.Fatalf("左键应回到原主题 %q，得到 %q", before, m.cfg.Theme)
+	}
+}
+
+func TestUpdateSettingsArrowTabsWhenNotOnTheme(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
+	m.Update(keyMsg("4"))
+	m.settingCursor = 0
+	before := m.cfg.Theme
+	m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	if m.cfg.Theme != before {
+		t.Fatalf("非主题行按右键不应改主题，得到 %q", m.cfg.Theme)
+	}
+	if m.mode != modeSettings {
+		t.Fatalf("左右键不再切标签，mode 应为设置页，得到 %v", m.mode)
+	}
+}
+
+func TestUpdateSettingsEnterOpensPrompt(t *testing.T) {
+	t.Setenv("ASMRONER_HOME", t.TempDir())
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
+	m.Update(keyMsg("4"))
+	m.settingCursor = settingRowIndex(t, m, "代理")
+	_, cmd := m.Update(keyMsg("enter"))
+	if !m.prompting {
+		t.Fatal("enter 应打开输入框")
+	}
+	if m.promptAction != "setting:proxy" {
+		t.Fatalf("promptAction = %q，期望 setting:proxy", m.promptAction)
+	}
+	if cmd == nil {
+		t.Fatal("打开输入框应返回闪烁命令")
+	}
+	m.promptInput.SetValue("socks5://127.0.0.1:1080")
+	m.Update(keyMsg("enter"))
+	if m.cfg.Proxy != "socks5://127.0.0.1:1080" {
+		t.Fatalf("Proxy = %q，期望写入新值", m.cfg.Proxy)
+	}
+}
+
+func TestUpdateSettingsToggleShuffle(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
+	m.Update(keyMsg("4"))
+	before := m.shuffle
+	m.settingCursor = settingRowIndex(t, m, "随机播放")
+	m.Update(keyMsg("enter"))
+	if m.shuffle == before {
+		t.Fatal("enter 随机播放应切换开关")
+	}
+}
+
+func TestUpdateSettingsReadOnlyRowShowsStatus(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
+	m.Update(keyMsg("4"))
+	m.settingCursor = settingRowIndex(t, m, "API 地址")
+	m.Update(keyMsg("enter"))
+	if m.prompting {
+		t.Fatal("只读项不应打开输入框")
+	}
+	if !strings.Contains(m.status, "只读") {
+		t.Fatalf("status = %q，期望提示只读项", m.status)
+	}
+}
+
+func settingRowIndex(t *testing.T, m *Model, label string) int {
+	t.Helper()
+	for i, row := range m.settingsRows() {
+		if row.label == label {
+			return i
+		}
+	}
+	t.Fatalf("设置页缺少 %q 行", label)
+	return -1
+}
+
+func TestUpdateAPIProbeFailureFallsBackToSettings(t *testing.T) {
+	m := loadedBrowseModel(t)
+	m.Update(apiProbeMsg{first: false, mirror: "asmr-200", err: errors.New("dial tcp: connection refused")})
+	if m.mode != modeSettings {
+		t.Fatalf("mode = %v，期望回到设置页", m.mode)
+	}
+	if !m.setupRequired {
+		t.Fatal("探测失败应标记为需要重新配置")
+	}
+	if !strings.Contains(m.toast, "无法连接 API") {
+		t.Fatalf("toast = %q，期望提示无法连接 API", m.toast)
+	}
+}
+
+func TestGateBlocksNetworkUntilProbe(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
+	m.apiReady = false
+	_, cmd := m.Update(keyMsg("2"))
+	if cmd == nil {
+		t.Fatal("连通性未确认时按 2 应先探测")
+	}
+	if m.mode == modePlaylists {
+		t.Fatal("探测未完成前不应切换页面")
+	}
+	if m.probeAfter == nil {
+		t.Fatal("应暂存待重放的操作")
+	}
+}
+
+func TestGateAllowsWhenReady(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
+	_, cmd := m.Update(keyMsg("2"))
+	if m.mode != modePlaylists {
+		t.Fatalf("mode = %v，期望直接切到播放列表", m.mode)
+	}
+	if m.probeAfter != nil {
+		t.Fatal("已确认连通性时不应暂存操作")
+	}
+	if cmd == nil {
+		t.Fatal("切换播放列表应返回加载命令")
+	}
+}
+
+func TestProbeSuccessReplaysPendingAction(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
+	m.apiReady = false
+	m.Update(keyMsg("2"))
+	cmd := m.handleAPIProbe(apiProbeMsg{seq: m.probeSeq, mirror: "asmr-200"})
+	if !m.apiReady {
+		t.Fatal("探测成功应标记连通")
+	}
+	if m.setupRequired {
+		t.Fatal("探测成功不应要求重新配置")
+	}
+	if m.mode != modePlaylists {
+		t.Fatalf("mode = %v，期望重放打开播放列表", m.mode)
+	}
+	if cmd == nil {
+		t.Fatal("重放操作应返回加载命令")
+	}
+}
+
+func TestProbeFailureKeepsPendingAction(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
+	m.apiReady = false
+	m.Update(keyMsg("2"))
+	seq := m.probeSeq
+	m.handleAPIProbe(apiProbeMsg{seq: seq, err: context.DeadlineExceeded})
+	if m.apiReady {
+		t.Fatal("探测失败不应标记连通")
+	}
+	if m.mode != modeSettings {
+		t.Fatalf("mode = %v，期望回到设置页", m.mode)
+	}
+	if m.probeAfter != nil {
+		t.Fatal("探测失败应清空暂存操作")
+	}
+	if !strings.Contains(m.toast, "连接超时") {
+		t.Fatalf("toast = %q，期望提示连接超时", m.toast)
+	}
+}
+
+func TestStaleProbeResultIgnored(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
+	m.apiReady = false
+	m.Update(keyMsg("2"))
+	if cmd := m.handleAPIProbe(apiProbeMsg{seq: m.probeSeq - 1, err: errors.New("stale")}); cmd != nil {
+		t.Fatal("过期探测结果应被忽略")
+	}
+	if m.setupRequired {
+		t.Fatal("过期结果不应改变状态")
+	}
+}
+
+func TestProbeFailureHintTranslatesErrors(t *testing.T) {
+	m := newTestModel(t)
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{context.DeadlineExceeded, "连接超时"},
+		{&net.DNSError{Err: "no such host", Name: "api.asmr-200.com"}, "域名解析失败"},
+		{&api.APIError{Status: 503}, "HTTP 503"},
+		{&net.OpError{Op: "dial", Err: errors.New("connection refused")}, "无法连接"},
+	}
+	for _, c := range cases {
+		if got := m.probeFailureHint(c.err); !strings.Contains(got, c.want) {
+			t.Fatalf("probeFailureHint(%v) = %q，期望包含 %q", c.err, got, c.want)
+		}
+	}
+}
+
+func TestSetupNoticeShowsConfigProblems(t *testing.T) {
+	m := newTestModel(t)
+	m.SetConfigProblems([]string{"API 地址无法解析", "代理协议不支持"})
+	m.SetSetupRequired(true)
+	notice := m.setupNotice()
+	if !strings.Contains(notice, "API 地址无法解析") {
+		t.Fatalf("notice = %q，期望包含配置问题", notice)
+	}
+	if !strings.Contains(notice, "代理协议不支持") {
+		t.Fatalf("notice = %q，期望包含全部问题", notice)
+	}
+}
+
+func TestNetworkFailureRevokesReady(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
+	m.handleWorksLoaded(worksLoadedMsg{seq: m.seq, err: context.DeadlineExceeded})
+	if m.apiReady {
+		t.Fatal("网络失败后应撤销连通标记")
+	}
+	if !m.setupRequired {
+		t.Fatal("网络失败后应要求回到设置页")
+	}
+	if m.setupReason != setupReasonUnreachable {
+		t.Fatalf("setupReason = %q，期望 unreachable", m.setupReason)
+	}
+	if !strings.Contains(m.toast, "连接超时") {
+		t.Fatalf("toast = %q，期望提示连接超时", m.toast)
+	}
+}
+
+func TestNetworkFailureIgnoredForServerError(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
+	m.handleWorksLoaded(worksLoadedMsg{seq: m.seq, err: &api.APIError{Status: 500}})
+	if !m.apiReady {
+		t.Fatal("服务端错误不应撤销连通标记")
+	}
+	if m.setupRequired {
+		t.Fatal("服务端错误不应要求重新配置")
+	}
+}
+
+func TestStartupProbeFailureShowsSettings(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
+	m.apiReady = false
+	m.setupRequired = false
+	cmd := m.handleAPIProbe(apiProbeMsg{seq: m.probeSeq, first: true, err: context.DeadlineExceeded})
+	if cmd != nil {
+		t.Fatal("启动探测失败时不应继续加载列表")
+	}
+	if m.mode != modeSettings {
+		t.Fatalf("mode = %v，期望进入设置页", m.mode)
+	}
+	if !m.setupRequired {
+		t.Fatal("启动探测失败应要求用户处理配置")
+	}
+	if !strings.Contains(m.setupNotice(), "连接超时") {
+		t.Fatalf("notice = %q，期望包含连接超时提示", m.setupNotice())
+	}
+}
+
+func TestStartupProbeSuccessLoadsWorks(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
+	m.apiReady = false
+	cmd := m.handleAPIProbe(apiProbeMsg{seq: m.probeSeq, first: true, mirror: "asmr-200"})
+	if cmd == nil {
+		t.Fatal("启动探测成功应加载列表")
+	}
+	if !m.apiReady {
+		t.Fatal("启动探测成功应标记连通")
+	}
+	if m.mode != modeBrowse {
+		t.Fatalf("mode = %v，期望浏览页", m.mode)
+	}
+}
+
+func TestUpdateListFilterNarrowsWorks(t *testing.T) {
+	m := loadedBrowseModel(t)
+	m.Update(keyMsg("F"))
+	if !m.filtering {
+		t.Fatal("F 应进入筛选输入态")
+	}
+	m.filterInput.SetValue("测试社")
+	m.filter = "测试社"
+	m.applyFilter()
+	if len(m.works) != 1 {
+		t.Fatalf("筛选后 works = %d，期望 1", len(m.works))
+	}
+	if m.works[0].ID != 300123456 {
+		t.Fatalf("筛选结果 ID = %d，期望 300123456", m.works[0].ID)
+	}
+	m.Update(keyMsg("esc"))
+	if m.filter != "" || len(m.works) != len(m.allWorks) {
+		t.Fatalf("esc 应清除筛选，filter = %q，works = %d", m.filter, len(m.works))
+	}
+}
+
+func TestUpdateListFilterMatchesIDAndTag(t *testing.T) {
+	m := loadedBrowseModel(t)
+	m.filter = "VJ"
+	m.applyFilter()
+	if len(m.works) != 1 {
+		t.Fatalf("按编号筛选 works = %d，期望 1", len(m.works))
+	}
+	m.filter = "舔耳"
+	m.applyFilter()
+	if len(m.works) != 1 {
+		t.Fatalf("按标签筛选 works = %d，期望 1", len(m.works))
+	}
+	m.filter = "不存在的关键词"
+	m.applyFilter()
+	if len(m.works) != 0 {
+		t.Fatalf("无匹配时 works = %d，期望 0", len(m.works))
+	}
+}
+
+func TestUpdateListJumpToID(t *testing.T) {
+	m := loadedBrowseModel(t)
+	m.cursor = 0
+	m.Update(keyMsg("J"))
+	if !m.prompting {
+		t.Fatal("J 应打开编号定位输入框")
+	}
+	m.promptInput.SetValue("vj")
+	m.Update(keyMsg("enter"))
+	if m.cursor != 1 {
+		t.Fatalf("cursor = %d，期望定位到第 2 条", m.cursor)
+	}
+}
+
+func TestUpdateNoticesStackAndExpire(t *testing.T) {
+	m := loadedBrowseModel(t)
+	m.setToast("第一条")
+	m.setStatus("第二条")
+	m.setToast("第三条")
+	m.setToast("第四条")
+	if len(m.notices) != maxNotices {
+		t.Fatalf("notices = %d，期望 %d", len(m.notices), maxNotices)
+	}
+	if m.notices[len(m.notices)-1].text != "第四条" {
+		t.Fatalf("最新通知 = %q，期望第四条", m.notices[len(m.notices)-1].text)
+	}
+	for i := range m.notices {
+		m.notices[i].at = time.Now().Add(-time.Minute)
+	}
+	m.expireNotices()
+	if len(m.notices) != 0 {
+		t.Fatalf("过期后 notices = %d，期望 0", len(m.notices))
+	}
+}
+
+func TestMouseClickTabSwitchesMode(t *testing.T) {
+	m := loadedBrowseModel(t)
+	if _, ok := m.tabAtX(0); ok {
+		t.Fatal("最左侧位置不应命中标签")
+	}
+	clickX := 0
+	for x := 1; x < 40; x++ {
+		if target, hit := m.tabAtX(x); hit {
+			clickX = x
+			if target != modeBrowse {
+				t.Fatalf("首个标签应为浏览页，得到 %v", target)
+			}
+			break
+		}
+	}
+	if clickX == 0 {
+		t.Fatal("未能在顶栏找到标签命中区域")
+	}
+	m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: clickX, Y: 0})
+	if m.mode != modeBrowse {
+		t.Fatalf("点击第一个标签后 mode = %v，期望浏览页", m.mode)
+	}
+}
+
+func TestMouseClickListSelectsWork(t *testing.T) {
+	m := loadedBrowseModel(t)
+	m.cursor = 0
+	m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 4, Y: 3 + m.rowHeight()})
+	if m.cursor != 1 {
+		t.Fatalf("cursor = %d，期望点击后选中第 2 条", m.cursor)
+	}
+}
+
+func TestMouseWheelScrollsSettings(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
+	m.Update(keyMsg("4"))
+	m.settingCursor = 0
+	m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown})
+	if m.settingCursor != 1 {
+		t.Fatalf("settingCursor = %d，期望 1", m.settingCursor)
+	}
+	m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonWheelUp})
+	if m.settingCursor != 0 {
+		t.Fatalf("settingCursor = %d，期望回到 0", m.settingCursor)
+	}
+}
+
+func TestSettingsDisplayHasGroupHeaders(t *testing.T) {
+	m := newTestModel(t)
+	entries := m.settingsDisplay(m.settingsRows())
+	headers := 0
+	for _, entry := range entries {
+		if entry.row < 0 {
+			headers++
+		}
+	}
+	if headers < 5 {
+		t.Fatalf("分组标题 = %d，期望至少 5 个", headers)
+	}
+	if len(entries) != len(m.settingsRows())+headers {
+		t.Fatalf("展示条目 = %d，期望 %d", len(entries), len(m.settingsRows())+headers)
+	}
+}
+
+func TestSettingsGroupCollapseHidesRows(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
+	m.Update(keyMsg("4"))
+	rows := m.settingsRows()
+	m.settingCursor = settingRowIndex(t, m, "代理")
+	group := rows[m.settingCursor].group
+	before := len(m.settingsDisplay(rows))
+	m.Update(keyMsg("z"))
+	if !m.collapsed[group] {
+		t.Fatalf("z 应折叠分组 %q", group)
+	}
+	after := len(m.settingsDisplay(rows))
+	if after >= before {
+		t.Fatalf("折叠后条目 = %d，期望少于 %d", after, before)
+	}
+	entries := m.settingsDisplay(rows)
+	if m.displayIndexOf(entries, m.settingCursor) < 0 {
+		t.Fatal("折叠后光标应退回到可见行")
+	}
+	m.Update(keyMsg("z"))
+	if len(m.collapsed) < 2 {
+		t.Fatal("第二次 z 应折叠光标所在分组")
+	}
+	m.Update(keyMsg("Z"))
+	if len(m.collapsed) != 0 {
+		t.Fatal("Z 应展开所有分组")
+	}
+	if len(m.settingsDisplay(rows)) != before {
+		t.Fatal("展开后条目数应恢复")
+	}
+}
+
+func TestSettingsNavigationSkipsCollapsedRows(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
+	m.Update(keyMsg("4"))
+	rows := m.settingsRows()
+	m.collapsed["外观"] = true
+	m.settingCursor = settingRowIndex(t, m, "测试连通性")
+	m.Update(keyMsg("j"))
+	if rows[m.settingCursor].group == "外观" {
+		t.Fatalf("j 不应跳到已折叠分组，cursor = %d", m.settingCursor)
+	}
+}
+
+func TestDetailArrowKeysPageTracks(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 110, Height: 24})
+	m.mode = modeDetail
+	m.detail = sampleWorks()[0]
+	tracks := make([]api.TrackFile, 0, 40)
+	for i := 0; i < 40; i++ {
+		tracks = append(tracks, api.TrackFile{Path: "track.mp3", Title: "音轨"})
+	}
+	m.tracks = tracks
+	m.trackCursor = 0
+	m.trackOffset = 0
+	rows := m.trackRows()
+	m.Update(keyMsg("right"))
+	if m.trackCursor != rows {
+		t.Fatalf("trackCursor = %d，期望翻页到 %d", m.trackCursor, rows)
+	}
+	m.Update(keyMsg("left"))
+	if m.trackCursor != 0 {
+		t.Fatalf("trackCursor = %d，期望翻回 0", m.trackCursor)
+	}
+	m.Update(keyMsg("left"))
+	if m.trackCursor != 0 {
+		t.Fatalf("首屏再翻页应停在 0，实际 %d", m.trackCursor)
 	}
 }

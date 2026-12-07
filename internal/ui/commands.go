@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"net/url"
+	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -46,6 +48,13 @@ type coverLoadedMsg struct {
 	id  uint32
 	img image.Image
 	err error
+}
+
+type subtitleLoadedMsg struct {
+	seq   int
+	key   string
+	track *subtitleTrack
+	err   error
 }
 
 type loginDoneMsg struct {
@@ -187,22 +196,59 @@ func (m *Model) loadPlaylistsCmd() tea.Cmd {
 }
 
 func (m *Model) loadCoverCmd(workID uint32) tea.Cmd {
-	m.seq++
-	seq := m.seq
 	client := m.client
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		data, err := client.FetchCover(ctx, workID)
 		if err != nil {
-			return coverLoadedMsg{seq: seq, id: workID, err: err}
+			return coverLoadedMsg{id: workID, err: err}
 		}
 		img, err := decodeCover(data)
 		if err != nil {
-			return coverLoadedMsg{seq: seq, id: workID, err: err}
+			return coverLoadedMsg{id: workID, err: err}
 		}
-		return coverLoadedMsg{seq: seq, id: workID, img: img}
+		return coverLoadedMsg{id: workID, img: img}
 	}
+}
+
+// loadSubtitleCmd 加载字幕：src 为 http(s) 地址时下载文本，否则视为字幕内容直接解析。
+func (m *Model) loadSubtitleCmd(key, src string) tea.Cmd {
+	m.subtitleSeq++
+	seq := m.subtitleSeq
+	client := m.client
+	return func() tea.Msg {
+		raw := src
+		if u := subtitleRemoteURL(client.BaseURL(), src); u != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			data, err := client.GetBytes(ctx, u)
+			if err != nil {
+				return subtitleLoadedMsg{seq: seq, key: key, err: err}
+			}
+			raw = string(data)
+		}
+		return subtitleLoadedMsg{seq: seq, key: key, track: parseSubtitle(raw)}
+	}
+}
+
+// subtitleRemoteURL 判断字幕来源是否为可下载地址，并补全站内相对路径。
+func subtitleRemoteURL(base, src string) string {
+	trimmed := strings.TrimSpace(src)
+	if trimmed == "" || strings.Contains(trimmed, "\n") {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
+		return trimmed
+	}
+	if !strings.HasPrefix(trimmed, "/") {
+		return ""
+	}
+	u, err := url.Parse(base)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host + trimmed
 }
 
 func (m *Model) loginCmd(name, password string) tea.Cmd {

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"strings"
 	"testing"
 )
 
@@ -74,5 +76,78 @@ func TestConfigNormalizeCacheMax(t *testing.T) {
 	}
 	if got := cfg.CacheMaxBytes(); got != 2<<30 {
 		t.Fatalf("CacheMaxBytes() = %d", got)
+	}
+}
+
+func TestValidate(t *testing.T) {
+	if problems := Default().Validate(); len(problems) != 0 {
+		t.Fatalf("默认配置应通过校验，实际：%v", problems)
+	}
+
+	badProxy := Default()
+	badProxy.Proxy = "ftp://127.0.0.1:21"
+	if problems := badProxy.Validate(); len(problems) == 0 {
+		t.Fatal("ftp 代理应被拒绝")
+	}
+
+	okProxy := Default()
+	okProxy.Proxy = "socks5://127.0.0.1:7890"
+	if problems := okProxy.Validate(); len(problems) != 0 {
+		t.Fatalf("socks5 代理应通过校验，实际：%v", problems)
+	}
+
+	badBase := Default()
+	badBase.APIBase = "://missing-host"
+	if problems := badBase.Validate(); len(problems) == 0 {
+		t.Fatal("非法 API 地址应被拒绝")
+	}
+}
+
+func TestExists(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("ASMRONER_HOME", dir)
+	if Exists() {
+		t.Fatal("空目录下不应存在配置文件")
+	}
+	if err := Default().Save(); err != nil {
+		t.Fatalf("Save() 失败：%v", err)
+	}
+	if !Exists() {
+		t.Fatal("保存后应检测到配置文件")
+	}
+}
+
+func TestLoadIgnoresInvalidProxy(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("ASMRONER_HOME", dir)
+	if err := os.MkdirAll(ConfigDir(), 0o755); err != nil {
+		t.Fatalf("创建目录失败：%v", err)
+	}
+	if err := os.WriteFile(ConfigPath(), []byte("proxy = \"ftp://127.0.0.1:21\"\n"), 0o600); err != nil {
+		t.Fatalf("写入配置失败：%v", err)
+	}
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() 失败：%v", err)
+	}
+	if cfg.Proxy != "" {
+		t.Fatalf("Proxy = %q，期望非法代理被清空", cfg.Proxy)
+	}
+	problems := strings.Join(cfg.Validate(), "；")
+	if !strings.Contains(problems, "已忽略非法代理") {
+		t.Fatalf("Validate() = %q，期望提示已忽略非法代理", problems)
+	}
+	if err := cfg.Save(); err != nil {
+		t.Fatalf("Save() 失败：%v", err)
+	}
+	reloaded, err := Load()
+	if err != nil {
+		t.Fatalf("二次 Load() 失败：%v", err)
+	}
+	if reloaded.Proxy != "" {
+		t.Fatalf("重载后 Proxy = %q，期望仍为空", reloaded.Proxy)
+	}
+	if problems := reloaded.Validate(); len(problems) != 0 {
+		t.Fatalf("重载后 Validate() = %v，期望无问题", problems)
 	}
 }

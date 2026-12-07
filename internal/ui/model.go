@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"image"
 	"strings"
 	"time"
 
@@ -71,6 +72,9 @@ type Model struct {
 	vaID       string
 	neighborID uint32
 	works      []api.Work
+	allWorks   []api.Work
+	filter     string
+	filtering  bool
 	cursor     int
 	offset     int
 	pagination api.Pagination
@@ -82,6 +86,7 @@ type Model struct {
 	search            api.SearchFilter
 	searching         bool
 	searchInput       textinput.Model
+	filterInput       textinput.Model
 	commanding        bool
 	commandInput      textinput.Model
 	prompting         bool
@@ -112,7 +117,23 @@ type Model struct {
 	covers     *coverCache
 	coverOn    bool
 	coverID    uint32
+	coverW     int
+	coverH     int
 	coverLines []string
+	thumbs     map[uint32][]string
+	thumbQueue map[uint32]bool
+
+	subtitles   map[string]*subtitleTrack
+	subtitle    *subtitleTrack
+	subtitleKey string
+	subtitleSeq int
+
+	nowPlaying   bool
+	npCoverID    uint32
+	npCoverW     int
+	npCoverH     int
+	npCoverLines []string
+	npLoadingID  uint32
 
 	user       api.User
 	loginName  textinput.Model
@@ -122,6 +143,7 @@ type Model struct {
 	status  string
 	toast   string
 	toastAt time.Time
+	notices []notice
 	spinner int
 	seq     int
 	lastErr string
@@ -130,6 +152,17 @@ type Model struct {
 
 	cacheBytes int64
 	lastSaveAt time.Time
+
+	setupRequired  bool
+	setupReason    string
+	configProblems []string
+	settingCursor  int
+	settingOffset  int
+	collapsed      map[string]bool
+
+	apiReady   bool
+	probeSeq   int
+	probeAfter func() tea.Cmd
 
 	sleepAt         time.Time
 	sleepBaseVolume float64
@@ -147,16 +180,22 @@ func New(cfg config.Config, client *api.Client, st *store.Store, p *player.Playe
 		query:             api.DefaultWorkQuery(),
 		covers:            newCoverCache(8),
 		coverOn:           true,
+		thumbs:            map[uint32][]string{},
+		thumbQueue:        map[uint32]bool{},
+		subtitles:         map[string]*subtitleTrack{},
 		searchInput:       newInput("搜索关键词、$tag:…$ 或 RJ 编号"),
+		filterInput:       newInput("输入关键词筛选当前列表，esc 清除"),
 		commandInput:      newInput("输入命令，如 sort rating / goto RJ012345 / vol 60"),
 		promptInput:       newInput(""),
 		loginName:         newInput("用户名"),
 		loginPass:         newInput("密码"),
 		reviewFilter:      "",
 		showCoverInDetail: true,
+		collapsed:         map[string]bool{},
 	}
 	m.loginPass.EchoMode = textinput.EchoPassword
 	m.searchInput.Prompt = "/ "
+	m.filterInput.Prompt = "筛选 "
 	m.commandInput.Prompt = ": "
 	m.page = 1
 	m.sortIdx = sortIndex(api.SortCreateDate)
@@ -185,22 +224,102 @@ func sortIndex(order api.SortOrder) int {
 	return 0
 }
 
+const (
+	setupReasonFirst       = "first"
+	setupReasonInvalid     = "invalid"
+	setupReasonUnreachable = "unreachable"
+)
+
 func (m *Model) Init() tea.Cmd {
-	return tea.Batch(
-		m.loadWorksCmd(m.listSource, m.page),
-		tickCmd(),
-		waitPlayerEvent(m.player.Events()),
-	)
+	cmds := []tea.Cmd{tickCmd(), waitPlayerEvent(m.player.Events())}
+	if m.setupRequired {
+		m.mode = modeSettings
+		m.setToast("请先确认镜像与代理，按 t 检测 API 连通性后再加载内容")
+		return tea.Batch(cmds...)
+	}
+	m.loading = true
+	cmds = append(cmds, m.probeAPICmd(true))
+	return tea.Batch(cmds...)
 }
 
 func (m *Model) setToast(msg string) {
 	m.toast = msg
 	m.toastAt = time.Now()
+	m.pushNotice(msg, noticeWarn)
 }
 
 func (m *Model) setStatus(msg string) {
 	m.status = msg
 	m.toastAt = time.Now()
+	m.pushNotice(msg, noticeInfo)
+}
+
+type noticeKind int
+
+const (
+	noticeInfo noticeKind = iota
+	noticeWarn
+)
+
+const maxNotices = 3
+
+type notice struct {
+	text string
+	kind noticeKind
+	at   time.Time
+}
+
+func (n notice) ttl() time.Duration {
+	if n.kind == noticeInfo {
+		return 5 * time.Second
+	}
+	return 3 * time.Second
+}
+
+// pushNotice 把提示写入右下角通知队列；相同文案只刷新时间，避免重复堆叠。
+func (m *Model) pushNotice(text string, kind noticeKind) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	if len(m.notices) > 0 {
+		last := &m.notices[len(m.notices)-1]
+		if last.text == text {
+			last.at = time.Now()
+			return
+		}
+	}
+	m.notices = append(m.notices, notice{text: text, kind: kind, at: time.Now()})
+	if len(m.notices) > maxNotices {
+		m.notices = m.notices[len(m.notices)-maxNotices:]
+	}
+}
+
+func (m *Model) expireNotices() {
+	now := time.Now()
+	kept := m.notices[:0]
+	for _, n := range m.notices {
+		if now.Sub(n.at) <= n.ttl() {
+			kept = append(kept, n)
+		}
+	}
+	m.notices = kept
+}
+
+func (m *Model) noticeRows() int {
+	if len(m.notices) > maxNotices {
+		return maxNotices
+	}
+	return len(m.notices)
+}
+
+// bodyHeight 返回主体区域高度，通知队列出现时自动压缩主体，避免遮挡内容。
+func (m *Model) bodyHeight() int {
+	height := m.height - 4 - m.noticeRows()
+	if height < 3 {
+		height = 3
+	}
+	return height
 }
 
 const storeTimeout = 5 * time.Second
@@ -261,6 +380,7 @@ func (m *Model) clearToastIfExpired() {
 	if m.status != "" && time.Since(m.toastAt) > 5*time.Second {
 		m.status = ""
 	}
+	m.expireNotices()
 }
 
 func (m *Model) currentWork() (api.Work, bool) {
@@ -292,6 +412,84 @@ func (m *Model) moveCursor(delta int) {
 	m.refreshCover()
 }
 
+// setWorks 记录完整列表并应用当前筛选条件，m.works 始终是用于展示的子集。
+func (m *Model) setWorks(works []api.Work) {
+	m.allWorks = works
+	m.applyFilter()
+}
+
+// applyFilter 按当前筛选词重建可见列表，保持光标与偏移在合法范围。
+func (m *Model) applyFilter() {
+	m.filter = strings.TrimSpace(m.filter)
+	if m.filter == "" {
+		m.works = m.allWorks
+	} else {
+		filtered := make([]api.Work, 0, len(m.allWorks))
+		for _, work := range m.allWorks {
+			if fuzzyMatchWork(work, m.filter) {
+				filtered = append(filtered, work)
+			}
+		}
+		m.works = filtered
+	}
+	if m.cursor >= len(m.works) {
+		m.cursor = len(m.works) - 1
+	}
+	if m.cursor < 0 {
+		m.cursor = 0
+	}
+	m.ensureVisible()
+	m.coverLines = nil
+	m.refreshCover()
+}
+
+// patchWorks 同步更新可见列表与完整列表中的同一作品，避免筛选态下数据不一致。
+func (m *Model) patchWorks(id uint32, fn func(*api.Work)) {
+	for i := range m.works {
+		if m.works[i].ID == id {
+			fn(&m.works[i])
+		}
+	}
+	for i := range m.allWorks {
+		if m.allWorks[i].ID == id {
+			fn(&m.allWorks[i])
+		}
+	}
+}
+
+// fuzzyMatchWork 对编号、标题、社团与标签做模糊子序列匹配。
+func fuzzyMatchWork(work api.Work, query string) bool {
+	var b strings.Builder
+	b.WriteString(api.FormatWorkID(work.ID))
+	b.WriteString(" ")
+	b.WriteString(work.DisplayTitle())
+	b.WriteString(" ")
+	b.WriteString(work.CircleName())
+	for _, tag := range work.Tags {
+		b.WriteString(" ")
+		b.WriteString(tag.Name)
+	}
+	for _, va := range work.VaNames() {
+		b.WriteString(" ")
+		b.WriteString(va)
+	}
+	return fuzzySubsequence(strings.ToLower(b.String()), strings.ToLower(query))
+}
+
+func fuzzySubsequence(haystack, needle string) bool {
+	needles := []rune(needle)
+	if len(needles) == 0 {
+		return true
+	}
+	index := 0
+	for _, r := range haystack {
+		if index < len(needles) && r == needles[index] {
+			index++
+		}
+	}
+	return index == len(needles)
+}
+
 func (m *Model) ensureVisible() {
 	rows := m.listRows()
 	if rows <= 0 {
@@ -308,31 +506,75 @@ func (m *Model) ensureVisible() {
 	}
 }
 
+// rowHeight 返回列表中单条作品占用的行数：开启封面时用两行同时展示缩略图与信息。
+func (m *Model) rowHeight() int {
+	if m.coverOn && m.width >= 72 {
+		return 2
+	}
+	return 1
+}
+
 func (m *Model) listRows() int {
-	body := m.height - 5
+	body := m.bodyHeight() - 1
 	if body < 3 {
 		body = 3
 	}
-	return body - 2
+	rows := (body - 2) / m.rowHeight()
+	if rows < 1 {
+		rows = 1
+	}
+	return rows
+}
+
+// coverMaxCells 返回当前视图下封面可用的最大单元格宽高。
+func (m *Model) coverMaxCells() (int, int) {
+	switch m.mode {
+	case modeDetail:
+		if m.width >= 90 && m.showCoverInDetail {
+			return 44, 16
+		}
+		return 34, 12
+	default:
+		if m.width >= 90 && m.coverOn {
+			return 40, 14
+		}
+		return 34, 12
+	}
 }
 
 func (m *Model) refreshCover() {
 	if !m.coverOn {
 		m.coverLines = nil
+		m.coverID = 0
 		return
 	}
-	work, ok := m.currentWork()
-	if !ok {
+	id := uint32(0)
+	if m.mode == modeDetail && m.detail.ID != 0 {
+		id = m.detail.ID
+	} else if work, ok := m.currentWork(); ok {
+		id = work.ID
+	}
+	if id == 0 {
 		m.coverLines = nil
+		m.coverID = 0
 		return
 	}
-	if m.coverID == work.ID && m.coverLines != nil {
+	img, cached := m.covers.Get(id)
+	if !cached {
+		if m.coverID != id {
+			m.coverLines = nil
+			m.coverID = 0
+		}
 		return
 	}
-	if img, ok := m.covers.Get(work.ID); ok {
-		m.coverID = work.ID
-		m.coverLines = renderHalfBlocks(img, 34, 12)
+	maxW, maxH := m.coverMaxCells()
+	w, h := coverFitCells(img, maxW, maxH)
+	if m.coverID == id && m.coverW == w && m.coverH == h && m.coverLines != nil {
+		return
 	}
+	m.coverID = id
+	m.coverW, m.coverH = w, h
+	m.coverLines = renderHalfBlocks(img, w, h)
 }
 
 func (m *Model) resetList(source listSource, title string) {
@@ -341,16 +583,26 @@ func (m *Model) resetList(source listSource, title string) {
 	m.cursor = 0
 	m.offset = 0
 	m.works = nil
+	m.allWorks = nil
+	m.filter = ""
+	m.filtering = false
+	m.filterInput.SetValue("")
 	m.pagination = api.Pagination{}
 }
 
 func (m *Model) startSearch(keyword string) tea.Cmd {
-	m.search.Keyword = keyword
-	m.resetList(sourceSearch, "搜索："+keyword)
-	m.query.Page = 1
-	m.page = 1
-	m.loading = true
-	return m.loadWorksCmd(sourceSearch, 1)
+	run := func() tea.Cmd {
+		m.search.Keyword = keyword
+		m.resetList(sourceSearch, "搜索："+keyword)
+		m.query.Page = 1
+		m.page = 1
+		m.loading = true
+		return m.loadWorksCmd(sourceSearch, 1)
+	}
+	if cmd := m.gateAPI(run); cmd != nil {
+		return cmd
+	}
+	return run()
 }
 
 func (m *Model) applySort(idx int) tea.Cmd {
@@ -380,10 +632,97 @@ func (m *Model) queueFromTracks(work api.Work, files []api.TrackFile) []player.T
 			Title:    file.Title,
 			URL:      file.URL,
 			Hash:     file.Hash,
+			Subtitle: file.Subtitle,
 			Duration: file.Duration,
 		})
 	}
 	return queue
+}
+
+// attachSubtitles 为音轨匹配字幕来源：优先使用节点自带字幕，
+// 其次尝试同目录下同名或就近的 .vtt/.srt/.lrc 文本节点。
+func attachSubtitles(files []api.TrackFile) {
+	var candidates []api.TrackFile
+	for _, file := range files {
+		if subtitleFileKind(file) {
+			candidates = append(candidates, file)
+		}
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	for i := range files {
+		if !audioFileKind(files[i]) || files[i].Subtitle != "" {
+			continue
+		}
+		if src := nearestSubtitle(files[i], candidates); src != "" {
+			files[i].Subtitle = src
+		}
+	}
+}
+
+func audioFileKind(file api.TrackFile) bool {
+	return file.Kind == "" || file.Kind == api.NodeAudio
+}
+
+func subtitleFileKind(file api.TrackFile) bool {
+	if file.URL == "" {
+		return false
+	}
+	if file.Kind == api.NodeText {
+		return true
+	}
+	lower := strings.ToLower(file.Title)
+	for _, ext := range []string{".vtt", ".srt", ".lrc", ".ass", ".ssa"} {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func nearestSubtitle(audio api.TrackFile, candidates []api.TrackFile) string {
+	dir := dirOf(audio.Path)
+	base := strings.TrimSuffix(filepathBase(audio.Path), filepathExt(audio.Path))
+	var best string
+	bestScore := -1
+	for _, cand := range candidates {
+		if cand.URL == "" {
+			continue
+		}
+		score := 0
+		if dirOf(cand.Path) == dir {
+			score += 2
+		}
+		candBase := strings.TrimSuffix(filepathBase(cand.Path), filepathExt(cand.Path))
+		if base != "" && candBase != "" && (strings.HasPrefix(candBase, base) || strings.HasPrefix(base, candBase)) {
+			score += 4
+		}
+		if score > bestScore {
+			bestScore = score
+			best = cand.URL
+		}
+	}
+	return best
+}
+
+func filepathBase(path string) string {
+	if idx := strings.LastIndex(path, "/"); idx >= 0 {
+		return path[idx+1:]
+	}
+	return path
+}
+
+func filepathExt(path string) string {
+	base := filepathBase(path)
+	if idx := strings.LastIndex(base, "."); idx >= 0 {
+		return base[idx:]
+	}
+	return ""
+}
+
+func subtitleKeyOf(track player.Track) string {
+	return fmt.Sprintf("%d|%s", track.WorkID, track.Path)
 }
 
 func (m *Model) playQueueAt(idx int, start time.Duration) tea.Cmd {
@@ -411,6 +750,115 @@ func (m *Model) playQueueAt(idx int, start time.Duration) tea.Cmd {
 	cancel()
 	m.storeFailed("记录播放", err)
 	m.saveHistory(track, start)
+	m.nowPlaying = true
+	m.npCoverID = 0
+	m.npCoverW, m.npCoverH = 0, 0
+	m.npCoverLines = nil
+	return tea.Batch(m.prepareSubtitle(track), m.ensurePlayingCover())
+}
+
+// prepareSubtitle 在开始播放时加载当前音轨对应的字幕。
+func (m *Model) prepareSubtitle(track player.Track) tea.Cmd {
+	key := subtitleKeyOf(track)
+	m.subtitleKey = key
+	m.subtitle = nil
+	if track.Subtitle == "" {
+		return nil
+	}
+	if cached, ok := m.subtitles[key]; ok {
+		m.subtitle = cached
+		return nil
+	}
+	return m.loadSubtitleCmd(key, track.Subtitle)
+}
+
+// ensurePlayingCover 在播放页打开时补齐当前作品的封面，避免重复请求。
+func (m *Model) ensurePlayingCover() tea.Cmd {
+	snap := m.player.Snapshot()
+	id := snap.Track.WorkID
+	if id == 0 || !m.coverOn {
+		return nil
+	}
+	maxW, maxH := 42, 18
+	if m.width < 90 {
+		if inner := m.width - 2; inner < maxW {
+			maxW = inner
+		}
+		maxH = 12
+	}
+	if img, ok := m.covers.Get(id); ok {
+		w, h := coverFitCells(img, maxW, maxH)
+		if m.npCoverID == id && m.npCoverW == w && m.npCoverH == h && len(m.npCoverLines) > 0 {
+			return nil
+		}
+		m.npCoverID = id
+		m.npCoverW, m.npCoverH = w, h
+		m.npCoverLines = renderHalfBlocks(img, w, h)
+		return nil
+	}
+	if m.npLoadingID == id {
+		return nil
+	}
+	m.npLoadingID = id
+	return m.loadCoverCmd(id)
+}
+
+// thumbCellsW/thumbCellsH 是列表缩略图的固定尺寸，保证每行宽度一致。
+const (
+	thumbCellsW = 6
+	thumbCellsH = 2
+)
+
+func (m *Model) thumbOf(workID uint32) []string {
+	if !m.coverOn || m.width < 72 {
+		return nil
+	}
+	return m.thumbs[workID]
+}
+
+// rememberThumb 缓存列表缩略图，供滚动时复用。
+func (m *Model) rememberThumb(workID uint32, img image.Image) {
+	if img == nil {
+		return
+	}
+	if len(m.thumbs) > 512 {
+		m.thumbs = map[uint32][]string{}
+	}
+	m.thumbs[workID] = renderHalfBlocks(img, thumbCellsW, thumbCellsH)
+}
+
+// ensureListCovers 逐个补齐当前可见作品的封面，用节流方式避免一次性发起大量请求。
+func (m *Model) ensureListCovers() tea.Cmd {
+	if !m.coverOn || m.nowPlaying || m.width < 72 || m.loading {
+		return nil
+	}
+	switch m.mode {
+	case modeBrowse, modeReviews, modePlaylistWorks:
+	default:
+		return nil
+	}
+	end := m.offset + m.listRows()
+	if end > len(m.works) {
+		end = len(m.works)
+	}
+	for i := m.offset; i < end; i++ {
+		id := m.works[i].ID
+		if id == 0 {
+			continue
+		}
+		if _, ok := m.thumbs[id]; ok {
+			continue
+		}
+		if m.thumbQueue[id] {
+			continue
+		}
+		if img, ok := m.covers.Get(id); ok {
+			m.rememberThumb(id, img)
+			continue
+		}
+		m.thumbQueue[id] = true
+		return m.loadCoverCmd(id)
+	}
 	return nil
 }
 
@@ -563,6 +1011,27 @@ func (m *Model) SetCoverEnabled(enabled bool) {
 	m.showCoverInDetail = enabled
 	if !enabled {
 		m.coverLines = nil
+	}
+}
+
+// SetSetupRequired 标记启动时需要用户先完成配置（首次运行或配置不合法）。
+func (m *Model) SetSetupRequired(required bool) {
+	m.setupRequired = required
+	if required {
+		m.apiReady = false
+		if len(m.configProblems) > 0 {
+			m.setupReason = setupReasonInvalid
+		} else if m.setupReason != setupReasonUnreachable {
+			m.setupReason = setupReasonFirst
+		}
+	}
+}
+
+// SetConfigProblems 记录配置校验发现的问题，供设置页展示。
+func (m *Model) SetConfigProblems(problems []string) {
+	m.configProblems = problems
+	if len(problems) > 0 && m.setupRequired {
+		m.setupReason = setupReasonInvalid
 	}
 }
 

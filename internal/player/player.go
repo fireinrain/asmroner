@@ -33,6 +33,7 @@ type Track struct {
 	Title    string
 	URL      string
 	Hash     string
+	Subtitle string
 	Duration float64
 }
 

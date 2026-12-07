@@ -223,8 +223,36 @@ type TrackNode struct {
 	Size             uint64      `json:"size"`
 	Hash             string      `json:"hash"`
 	WorkTitle        string      `json:"workTitle"`
-	Subtitle         string      `json:"subtitle"`
+	Subtitle         SubtitleRef `json:"subtitle"`
 }
+
+// SubtitleRef 兼容字幕字段的多种返回形态：可能是纯文本、URL，
+// 也可能是内嵌字幕数据的 JSON 对象或数组。
+type SubtitleRef string
+
+func (s *SubtitleRef) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*s = ""
+		return nil
+	}
+	switch trimmed[0] {
+	case '"':
+		var str string
+		if err := json.Unmarshal(data, &str); err != nil {
+			return err
+		}
+		*s = SubtitleRef(str)
+		return nil
+	case '{', '[':
+		*s = SubtitleRef(trimmed)
+		return nil
+	}
+	*s = ""
+	return nil
+}
+
+func (s SubtitleRef) String() string { return string(s) }
 
 func (n TrackNode) IsFolder() bool {
 	return n.Kind == NodeFolder || len(n.Children) > 0
@@ -246,6 +274,7 @@ type TrackFile struct {
 	Kind     NodeKind
 	URL      string
 	Hash     string
+	Subtitle string
 	Duration float64
 	Size     uint64
 }
@@ -270,6 +299,7 @@ func FlattenTracks(nodes []TrackNode) []TrackFile {
 				Kind:     node.Kind,
 				URL:      node.PlayableURL(),
 				Hash:     node.Hash,
+				Subtitle: string(node.Subtitle),
 				Duration: node.Duration,
 				Size:     node.Size,
 			})

@@ -56,6 +56,34 @@ func decodeCover(data []byte) (image.Image, error) {
 	return img, nil
 }
 
+// coverFitCells 按图片宽高比计算在 maxW×maxH 单元格画布内的最大贴合尺寸，
+// 使封面填满可用区域而不是居中留白。
+func coverFitCells(img image.Image, maxW, maxH int) (int, int) {
+	if img == nil || maxW < 1 || maxH < 1 {
+		return 0, 0
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return 0, 0
+	}
+	cellsH := int(float64(maxW)*float64(h)/float64(w)/2 + 0.5)
+	if cellsH > maxH {
+		cellsH = maxH
+		cellsW := int(float64(maxH)*2*float64(w)/float64(h) + 0.5)
+		if cellsW < maxW {
+			maxW = cellsW
+		}
+	}
+	if cellsH < 1 {
+		cellsH = 1
+	}
+	if maxW < 1 {
+		maxW = 1
+	}
+	return maxW, cellsH
+}
+
 func renderHalfBlocks(img image.Image, cellsW, cellsH int) []string {
 	if img == nil || cellsW <= 0 || cellsH <= 0 {
 		return nil

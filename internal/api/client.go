@@ -201,6 +201,30 @@ func (c *Client) GetBytes(ctx context.Context, rawURL string) ([]byte, error) {
 	return data, nil
 }
 
+// ProbeHealth 以单次请求探测 API 是否可达，不做重试。
+// 启动前的连通性检查使用它，避免在网络不通时反复重试拖长等待时间。
+func (c *Client) ProbeHealth(ctx context.Context) (Health, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.APIURL("health"), nil)
+	if err != nil {
+		return Health{}, err
+	}
+	req.Header.Set("Accept", "text/plain")
+	req.Header.Set("User-Agent", c.userAgent)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return Health{}, err
+	}
+	defer resp.Body.Close()
+	data, err := readLimited(resp.Body, maxMediaBodyBytes)
+	if err != nil {
+		return Health{}, fmt.Errorf("read health response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return Health{}, &APIError{Status: resp.StatusCode, Body: string(data), Method: http.MethodGet, URL: req.URL.String()}
+	}
+	return Health{Status: strings.TrimSpace(string(data))}, nil
+}
+
 func (c *Client) request(ctx context.Context, method, rawURL string, body any, auth bool, out any) (*http.Response, error) {
 	resp, err := c.raw(ctx, method, rawURL, body, auth)
 	if err != nil {

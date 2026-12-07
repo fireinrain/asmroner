@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/fireinrain/asmroner/internal/config"
 )
 
 func TestRunCommandSwitchesListSource(t *testing.T) {
@@ -162,5 +164,22 @@ func TestRunCommandGotoOpensPrompt(t *testing.T) {
 	}
 	if !m.prompting || m.promptAction != "goto" {
 		t.Fatalf("prompting=%v action=%q，期望打开 goto 输入框", m.prompting, m.promptAction)
+	}
+}
+
+func TestRunCommandProxyRejectsInvalid(t *testing.T) {
+	t.Setenv("ASMRONER_HOME", t.TempDir())
+	m := newTestModel(t)
+	if cmd := m.runCommand("proxy ftp://127.0.0.1:21"); cmd != nil {
+		t.Fatal("非法代理不应发起连通性检测")
+	}
+	if m.cfg.Proxy != "" {
+		t.Fatalf("proxy = %q，期望未被写入", m.cfg.Proxy)
+	}
+	if !strings.Contains(m.toast, "代理") {
+		t.Fatalf("toast = %q，期望提示代理无效", m.toast)
+	}
+	if config.Exists() {
+		t.Fatal("非法代理不应写入配置文件")
 	}
 }

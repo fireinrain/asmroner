@@ -38,7 +38,7 @@ func run() error {
 		flagNoTUI   bool
 	)
 	flag.StringVar(&flagMirror, "mirror", "", "镜像站点："+strings.Join(config.MirrorNames(), " / ")+" 或完整 API 地址")
-	flag.StringVar(&flagTheme, "theme", "", "界面主题：dark / light")
+	flag.StringVar(&flagTheme, "theme", "", "界面主题："+strings.Join(ui.ThemeNames(), " / "))
 	flag.BoolVar(&flagNoCover, "no-cover", false, "关闭封面显示")
 	flag.StringVar(&flagCache, "cache-dir", "", "音频缓存目录")
 	flag.BoolVar(&flagNoTUI, "no-tui", false, "不启动 TUI，仅输出配置与运行状态")
@@ -79,7 +79,16 @@ func run() error {
 		}
 	}
 	if flagTheme != "" {
-		cfg.Theme = flagTheme
+		if !ui.IsValidTheme(flagTheme) {
+			return fmt.Errorf("未知主题 %q，可选：%s", flagTheme, strings.Join(ui.ThemeNames(), " / "))
+		}
+		cfg.Theme = strings.ToLower(flagTheme)
+	}
+
+	configProblems := cfg.Validate()
+	firstRun := !config.Exists()
+	if warning := cfg.ProxyWarning(); warning != "" {
+		logger.Warn("config", "proxy", warning)
 	}
 
 	client, err := api.NewClient(api.Options{
@@ -116,7 +125,7 @@ func run() error {
 	}
 
 	if flagNoTUI {
-		printStatus(cfg, client, p, cacheDir, logger)
+		printStatus(cfg, client, p, cacheDir, logger, configProblems)
 		return nil
 	}
 
@@ -126,8 +135,10 @@ func run() error {
 	if flagNoCover {
 		model.SetCoverEnabled(false)
 	}
+	model.SetConfigProblems(configProblems)
+	model.SetSetupRequired(firstRun || len(configProblems) > 0)
 
-	program := tea.NewProgram(model, tea.WithAltScreen(), tea.WithContext(ctx))
+	program := tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithContext(ctx))
 	if _, err := program.Run(); err != nil {
 		p.Stop()
 		return fmt.Errorf("运行 TUI: %w", err)
@@ -154,7 +165,7 @@ func proxyLabel(proxy string) string {
 
 func printStatus(cfg config.Config, client *api.Client, p *player.Player, cacheDir string, logger interface {
 	Warn(msg string, args ...any)
-}) {
+}, configProblems []string) {
 	fmt.Println("asmroner", selfupdate.Version)
 	fmt.Println("镜像站点:", cfg.MirrorLabel())
 	fmt.Println("API 地址:", cfg.BaseURL())
@@ -165,6 +176,11 @@ func printStatus(cfg config.Config, client *api.Client, p *player.Player, cacheD
 	fmt.Println("缓存上限:", cacheLimitLabel(cfg))
 	fmt.Println("代理:", proxyLabel(cfg.Proxy))
 	fmt.Println("主题:", cfg.Theme)
+	if len(configProblems) > 0 {
+		fmt.Println("配置问题:", strings.Join(configProblems, "；"))
+	} else {
+		fmt.Println("配置检查: 通过")
+	}
 	fmt.Printf("音量: %.0f%%  倍速: %.1fx\n", p.Volume()*100, p.Speed())
 	if client.HasToken() {
 		fmt.Println("登录状态: 已登录")
