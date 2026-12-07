@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +12,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/hashicorp/go-retryablehttp"
 )
 
 const (
@@ -31,12 +32,14 @@ type Options struct {
 }
 
 type Client struct {
-	http       *http.Client
-	base       string
-	media      string
-	userAgent  string
-	maxRetries int
-	token      atomic.Value
+	http      *http.Client
+	retry     *retryablehttp.Client
+	base      string
+	media     string
+	userAgent string
+	timeout   time.Duration
+	token     atomic.Value
+	onUnauth  atomic.Value
 }
 
 func NewClient(opts Options) (*Client, error) {
@@ -60,6 +63,7 @@ func NewClient(opts Options) (*Client, error) {
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
 		ForceAttemptHTTP2:     true,
 	}
 	proxyURL, err := ParseProxy(opts.Proxy)
@@ -77,15 +81,62 @@ func NewClient(opts Options) (*Client, error) {
 	if retries <= 0 {
 		retries = 3
 	}
+	// 底层 http.Client 不设置全局 Timeout：全局超时会把响应体读取一并计入，
+	// 大文件流式下载会在中途被中断（Client.Timeout or context cancellation while reading body）。
+	// 超时改由每次请求的 context 控制，读体超时由调用方（如下载器）自行看护。
+	hc := &http.Client{Transport: transport}
+	retry := retryablehttp.NewClient()
+	retry.HTTPClient = hc
+	retry.RetryMax = retries
+	retry.RetryWaitMin = 500 * time.Millisecond
+	retry.RetryWaitMax = 5 * time.Second
+	retry.Backoff = retryablehttp.DefaultBackoff
+	retry.Logger = nil
+	retry.CheckRetry = retryPolicy
+	retry.ErrorHandler = keepResponseOnFailure
 	c := &Client{
-		http:       &http.Client{Transport: transport, Timeout: timeout},
-		base:       base,
-		media:      strings.TrimSuffix(base, "/api"),
-		userAgent:  ua,
-		maxRetries: retries,
+		http:      hc,
+		retry:     retry,
+		base:      base,
+		media:     strings.TrimSuffix(base, "/api"),
+		userAgent: ua,
+		timeout:   timeout,
 	}
 	c.token.Store("")
 	return c, nil
+}
+
+// retryPolicy 在 retryablehttp 默认策略之上补充 408（请求超时）的重试。
+func retryPolicy(ctx context.Context, resp *http.Response, err error) (bool, error) {
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if resp != nil && resp.StatusCode == http.StatusRequestTimeout {
+		return true, nil
+	}
+	return retryablehttp.DefaultRetryPolicy(ctx, resp, err)
+}
+
+// keepResponseOnFailure 在重试耗尽后保留最后一次响应，交由调用方按状态码
+// 构造 APIError（默认处理器会关闭并丢弃响应体，导致错误信息缺失）。
+func keepResponseOnFailure(resp *http.Response, err error, _ int) (*http.Response, error) {
+	if err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// cancelOnClose 在响应体关闭时释放请求 context，避免超时计时器泄漏，
+// 同时保证调用方读取完响应体前不会提前取消。
+type cancelOnClose struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *cancelOnClose) Close() error {
+	err := b.ReadCloser.Close()
+	b.cancel()
+	return err
 }
 
 // ParseProxy 解析代理地址，支持 http / https / socks5 / socks5h。
@@ -118,6 +169,20 @@ func (c *Client) BaseURL() string { return c.base }
 func (c *Client) MediaOrigin() string { return c.media }
 
 func (c *Client) SetToken(token string) { c.token.Store(token) }
+
+func (c *Client) SetUnauthorizedHandler(fn func()) {
+	if fn == nil {
+		fn = func() {}
+	}
+	c.onUnauth.Store(fn)
+}
+
+func (c *Client) InvalidateToken() {
+	c.SetToken("")
+	if fn, ok := c.onUnauth.Load().(func()); ok && fn != nil {
+		fn()
+	}
+}
 
 func (c *Client) Token() string {
 	v, _ := c.token.Load().(string)
@@ -268,54 +333,50 @@ func (c *Client) raw(ctx context.Context, method, rawURL string, body any, auth 
 		}
 		payload = encoded
 	}
-	var lastErr error
-	for attempt := 0; attempt < c.maxRetries; attempt++ {
-		if attempt > 0 {
-			backoff := time.Duration(attempt) * 400 * time.Millisecond
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(backoff):
-			}
-		}
-		var reader io.Reader
-		if payload != nil {
-			reader = bytes.NewReader(payload)
-		}
-		req, err := http.NewRequestWithContext(ctx, method, rawURL, reader)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Accept", "application/json")
-		req.Header.Set("User-Agent", c.userAgent)
-		if payload != nil {
-			req.Header.Set("Content-Type", "application/json")
-		}
-		if auth && c.HasToken() {
-			req.Header.Set("Authorization", "Bearer "+c.Token())
-		}
-		resp, err := c.http.Do(req)
-		if err != nil {
-			lastErr = err
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			continue
-		}
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			return resp, nil
-		}
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		resp.Body.Close()
-		apiErr := &APIError{Status: resp.StatusCode, Body: string(data), Method: method, URL: rawURL}
-		if apiErr.Retryable() {
-			lastErr = apiErr
-			continue
-		}
-		return nil, apiErr
+	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	var rawBody any
+	if payload != nil {
+		rawBody = payload
 	}
-	if lastErr == nil {
-		lastErr = errors.New("request failed")
+	req, err := retryablehttp.NewRequestWithContext(reqCtx, method, rawURL, rawBody)
+	if err != nil {
+		cancel()
+		return nil, err
 	}
-	return nil, lastErr
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", c.userAgent)
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	usedToken := ""
+	if auth && c.HasToken() {
+		usedToken = c.Token()
+		req.Header.Set("Authorization", "Bearer "+usedToken)
+	}
+	resp, err := c.retry.Do(req)
+	if err != nil {
+		cancel()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if reqCtx.Err() == context.DeadlineExceeded {
+			return nil, fmt.Errorf("请求超时（%s）: %w", c.timeout, err)
+		}
+		return nil, err
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
+		return resp, nil
+	}
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	cancel()
+	if auth && resp.StatusCode == http.StatusUnauthorized {
+		// 仅当本次请求所用的 token 仍是当前 token 时才判定为失效，
+		// 避免旧 token 的迟到 401 把已经刷新好的新 token 再次清空。
+		if usedToken != "" && usedToken == c.Token() {
+			c.InvalidateToken()
+		}
+	}
+	return nil, &APIError{Status: resp.StatusCode, Body: string(data), Method: method, URL: rawURL}
 }

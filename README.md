@@ -146,7 +146,13 @@ go install github.com/fireinrain/asmroner/cmd/asmroner@latest
 
 ### 账户页
 
-输入用户名（`tab` 切到密码）后 `enter` 登录；登录后 token 写入配置文件（权限 `0600`）。
+默认以访客 `guest/guest` 自动登录，无需任何配置即可使用播放、评分、收藏等功能：
+
+- 启动时自动校验已有 token；失效则静默重新登录访客，自定义账户则提示重新输入密码
+- 运行中任意请求遇到 `401` 会自动重登并重试原请求，播放中的音轨在恢复后继续播放
+- 在账户页填写自己的用户名与密码（`tab` 切到密码）后 `enter` 登录即可切换到自定义账户
+- 配置文件只保存 `user_name` 与 `token`（权限 `0600`），密码仅在内存中使用，永不落盘
+- `:logout` 会清空会话并自动回落到访客模式
 
 ## 命令面板
 
@@ -208,7 +214,7 @@ go install github.com/fireinrain/asmroner/cmd/asmroner@latest
 mirror = "asmr-200"
 api_base = ""            # 非空时优先于 mirror
 token = ""               # 登录后自动写入，请勿外泄
-user_name = ""
+user_name = ""           # 留空即访客模式，填写后使用自定义账户
 volume = 0.8
 speed = 1.0
 theme = "dark"

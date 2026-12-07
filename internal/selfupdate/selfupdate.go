@@ -27,7 +27,7 @@ import (
 )
 
 // Version 由构建时的 -ldflags "-X .../internal/selfupdate.Version=..." 注入。
-var Version = "0.1.2"
+var Version = "0.1.3"
 
 const (
 	Repo      = "fireinrain/asmroner"

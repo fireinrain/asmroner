@@ -6,6 +6,77 @@ import (
 	"testing"
 )
 
+func TestAccountDefaultsToGuest(t *testing.T) {
+	cfg := Default()
+	if got := cfg.AccountName(); got != DefaultAccount {
+		t.Fatalf("AccountName() = %q，期望 %q", got, DefaultAccount)
+	}
+	if !cfg.IsGuest() {
+		t.Fatal("空用户名应视为访客模式")
+	}
+
+	cfg.UserName = "alice"
+	if got := cfg.AccountName(); got != "alice" {
+		t.Fatalf("AccountName() = %q，期望 alice", got)
+	}
+	if cfg.IsGuest() {
+		t.Fatal("自定义用户名不应视为访客")
+	}
+
+	cfg.UserName = " GUEST "
+	if !cfg.IsGuest() {
+		t.Fatal("guest 应大小写与空白不敏感地识别为访客")
+	}
+}
+
+func TestSessionPersistence(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("ASMRONER_HOME", dir)
+
+	cfg := Default()
+	cfg.SetSession("alice", "token-1")
+	if cfg.UserName != "alice" || cfg.Token != "token-1" {
+		t.Fatalf("SetSession 后 user=%q token=%q", cfg.UserName, cfg.Token)
+	}
+	if err := cfg.Save(); err != nil {
+		t.Fatalf("Save() 失败：%v", err)
+	}
+	reloaded, err := Load()
+	if err != nil {
+		t.Fatalf("Load() 失败：%v", err)
+	}
+	if reloaded.UserName != "alice" || reloaded.Token != "token-1" {
+		t.Fatalf("重载后 user=%q token=%q", reloaded.UserName, reloaded.Token)
+	}
+
+	reloaded.ClearSession()
+	if reloaded.UserName != "" || reloaded.Token != "" {
+		t.Fatalf("ClearSession 后 user=%q token=%q", reloaded.UserName, reloaded.Token)
+	}
+	if !reloaded.IsGuest() {
+		t.Fatal("清除会话后应回到访客模式")
+	}
+}
+
+func TestConfigNeverStoresPassword(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("ASMRONER_HOME", dir)
+
+	cfg := Default()
+	cfg.SetSession("alice", "token-1")
+	if err := cfg.Save(); err != nil {
+		t.Fatalf("Save() 失败：%v", err)
+	}
+	data, err := os.ReadFile(ConfigPath())
+	if err != nil {
+		t.Fatalf("读取配置失败：%v", err)
+	}
+	text := strings.ToLower(string(data))
+	if strings.Contains(text, "password") {
+		t.Fatalf("配置文件不应包含密码字段：%s", text)
+	}
+}
+
 func TestParseSize(t *testing.T) {
 	cases := []struct {
 		in   string

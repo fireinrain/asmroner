@@ -1,7 +1,9 @@
 package api
 
 import (
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 )
 
@@ -25,4 +27,9 @@ func (e *APIError) Error() string {
 
 func (e *APIError) Retryable() bool {
 	return e.Status == 429 || e.Status == 408 || e.Status >= 500
+}
+
+func IsUnauthorized(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.Status == http.StatusUnauthorized
 }

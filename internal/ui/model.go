@@ -139,6 +139,14 @@ type Model struct {
 	loginName  textinput.Model
 	loginPass  textinput.Model
 	loginFocus int
+	loginHint  string
+
+	authEvents  chan struct{}
+	authChecked bool
+	authPending bool
+	guestFailed bool
+	authReturn  mode
+	pendingPlay *player.Track
 
 	status  string
 	toast   string
@@ -199,12 +207,23 @@ func New(cfg config.Config, client *api.Client, st *store.Store, p *player.Playe
 	m.commandInput.Prompt = ": "
 	m.page = 1
 	m.sortIdx = sortIndex(api.SortCreateDate)
+	m.authEvents = make(chan struct{}, 1)
+	m.attachAuth(client)
 	if token := cfg.Token; token != "" {
 		m.client.SetToken(token)
-		m.user.Name = cfg.UserName
+		m.user.Name = cfg.AccountName()
 		m.user.LoggedIn = true
 	}
 	return m
+}
+
+func (m *Model) attachAuth(client *api.Client) {
+	client.SetUnauthorizedHandler(func() {
+		select {
+		case m.authEvents <- struct{}{}:
+		default:
+		}
+	})
 }
 
 func newInput(placeholder string) textinput.Model {
@@ -231,7 +250,7 @@ const (
 )
 
 func (m *Model) Init() tea.Cmd {
-	cmds := []tea.Cmd{tickCmd(), waitPlayerEvent(m.player.Events())}
+	cmds := []tea.Cmd{tickCmd(), waitPlayerEvent(m.player.Events()), waitAuthEvent(m.authEvents)}
 	if m.setupRequired {
 		m.mode = modeSettings
 		m.setToast("请先确认镜像与代理，按 t 检测 API 连通性后再加载内容")
@@ -352,6 +371,7 @@ func (m *Model) rebuildClient() error {
 	if m.cfg.Token != "" {
 		client.SetToken(m.cfg.Token)
 	}
+	m.attachAuth(client)
 	m.client = client
 	m.player.SetClient(client)
 	return nil
@@ -725,6 +745,16 @@ func subtitleKeyOf(track player.Track) string {
 	return fmt.Sprintf("%d|%s", track.WorkID, track.Path)
 }
 
+// indexOfTrack 在播放队列中查找与给定音轨匹配的位置，用于登录恢复后继续播放。
+func (m *Model) indexOfTrack(track player.Track) int {
+	for i, item := range m.queue {
+		if item.WorkID == track.WorkID && item.Index == track.Index {
+			return i
+		}
+	}
+	return -1
+}
+
 func (m *Model) playQueueAt(idx int, start time.Duration) tea.Cmd {
 	if idx < 0 || idx >= len(m.queue) {
 		return nil
@@ -736,6 +766,11 @@ func (m *Model) playQueueAt(idx int, start time.Duration) tea.Cmd {
 		work, _ = m.cachedWork(track.WorkID)
 	}
 	if err := m.player.Play(track, start); err != nil {
+		if api.IsUnauthorized(err) {
+			m.pendingPlay = &track
+			m.setStatus("登录状态已失效，重新登录后将自动继续播放 " + track.Title)
+			return nil
+		}
 		m.lastErr = err.Error()
 		m.setToast("播放失败：" + err.Error())
 		return nil

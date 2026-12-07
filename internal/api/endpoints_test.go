@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
+	"time"
 )
 
 func newTestClient(t *testing.T, handler http.HandlerFunc) *Client {
@@ -199,5 +202,91 @@ func TestProbeHealthSingleAttempt(t *testing.T) {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusInternalServerError {
 		t.Fatalf("err = %v，期望 APIError 500", err)
+	}
+}
+
+func TestRetryOnTransientServerError(t *testing.T) {
+	var calls int
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
+	})
+	var out map[string]any
+	if err := client.GetAnonymous(context.Background(), "tags", NewParams(), &out); err != nil {
+		t.Fatalf("GetAnonymous: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("calls = %d，期望重试一次后成功", calls)
+	}
+	if out["status"] != "ok" {
+		t.Fatalf("out = %v", out)
+	}
+}
+
+func TestNonRetryableErrorKeepsResponseBody(t *testing.T) {
+	var calls int
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("track not found"))
+	})
+	var out map[string]any
+	err := client.GetAnonymous(context.Background(), "works", NewParams(), &out)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("err = %v，期望 APIError", err)
+	}
+	if apiErr.Status != http.StatusNotFound || !strings.Contains(apiErr.Body, "track not found") {
+		t.Fatalf("apiErr = %+v，期望保留 404 响应体", apiErr)
+	}
+	if calls != 1 {
+		t.Fatalf("calls = %d，4xx 不应重试", calls)
+	}
+}
+
+func TestHTTPClientHasNoGlobalTimeout(t *testing.T) {
+	client, err := NewClient(Options{BaseURL: "http://127.0.0.1"})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	if got := client.HTTPClient().Timeout; got != 0 {
+		t.Fatalf("HTTPClient().Timeout = %v，全局超时会中断流式下载", got)
+	}
+}
+
+func TestHTTPClientStreamsSlowBody(t *testing.T) {
+	client, err := NewClient(Options{BaseURL: "http://127.0.0.1", Timeout: 80 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Error("响应不支持 Flush")
+			return
+		}
+		for i := 0; i < 4; i++ {
+			_, _ = w.Write([]byte("chunk"))
+			flusher.Flush()
+			time.Sleep(40 * time.Millisecond)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	resp, err := client.HTTPClient().Get(server.URL)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("读取响应体失败: %v", err)
+	}
+	if len(data) != 20 {
+		t.Fatalf("读取 %d 字节，期望 20", len(data))
 	}
 }

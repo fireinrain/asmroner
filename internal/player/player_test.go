@@ -1,9 +1,15 @@
 package player
 
 import (
+	"bytes"
+	"errors"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -168,5 +174,149 @@ func TestSeekWithoutTrackIsNoop(t *testing.T) {
 	}
 	if snap := p.Snapshot(); snap.State != StateIdle {
 		t.Fatalf("state = %q, want idle", snap.State)
+	}
+}
+
+func newDownloadPlayer(t *testing.T) *Player {
+	t.Helper()
+	client, err := api.NewClient(api.Options{BaseURL: "http://127.0.0.1"})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	p := New(client, t.TempDir())
+	t.Cleanup(p.Stop)
+	return p
+}
+
+func TestEnsureFileResumesPartialDownload(t *testing.T) {
+	payload := bytes.Repeat([]byte("a"), 4096)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "track.mp3", time.Time{}, bytes.NewReader(payload))
+	}))
+	t.Cleanup(server.Close)
+
+	p := newDownloadPlayer(t)
+	tmp := filepath.Join(p.cacheDir, "hash.mp3.part")
+	if err := os.WriteFile(tmp, payload[:1024], 0o644); err != nil {
+		t.Fatalf("写入半成品失败: %v", err)
+	}
+
+	path, err := p.ensureFile(Track{Hash: "hash", URL: server.URL + "/track.mp3", Title: "demo"})
+	if err != nil {
+		t.Fatalf("ensureFile: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("读取下载结果失败: %v", err)
+	}
+	if !bytes.Equal(data, payload) {
+		t.Fatalf("下载内容长度 %d，期望 %d", len(data), len(payload))
+	}
+}
+
+func TestEnsureFileRetriesAfterStreamInterruption(t *testing.T) {
+	payload := bytes.Repeat([]byte("b"), 8192)
+	var mu sync.Mutex
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload[:2048])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			panic(http.ErrAbortHandler)
+		}
+		http.ServeContent(w, r, "track.mp3", time.Time{}, bytes.NewReader(payload))
+	}))
+	t.Cleanup(server.Close)
+
+	p := newDownloadPlayer(t)
+	path, err := p.ensureFile(Track{Hash: "hash", URL: server.URL + "/track.mp3", Title: "demo"})
+	if err != nil {
+		t.Fatalf("ensureFile: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("读取下载结果失败: %v", err)
+	}
+	if !bytes.Equal(data, payload) {
+		t.Fatalf("下载内容长度 %d，期望 %d", len(data), len(payload))
+	}
+}
+
+func TestEnsureFileFailsOnPermanentStatus(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(server.Close)
+
+	p := newDownloadPlayer(t)
+	_, err := p.ensureFile(Track{Hash: "hash", URL: server.URL + "/track.mp3", Title: "demo"})
+	if err == nil {
+		t.Fatal("404 应返回错误")
+	}
+	if _, statErr := os.Stat(filepath.Join(p.cacheDir, "hash.mp3.part")); !os.IsNotExist(statErr) {
+		t.Fatal("永久失败应清理 .part 文件")
+	}
+}
+
+func TestEnsureFileStopsOnUnauthorized(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(server.Close)
+
+	p := newDownloadPlayer(t)
+	p.client.SetToken("stale")
+	notified := false
+	p.client.SetUnauthorizedHandler(func() { notified = true })
+
+	_, err := p.ensureFile(Track{Hash: "hash", URL: server.URL + "/track.mp3", Title: "demo"})
+	if err == nil {
+		t.Fatal("401 应返回错误")
+	}
+	if !errors.Is(err, errDownloadAuth) {
+		t.Fatalf("err = %v，期望包含 errDownloadAuth", err)
+	}
+	if !api.IsUnauthorized(err) {
+		t.Fatalf("err = %v，期望可被识别为 401", err)
+	}
+	if !notified {
+		t.Fatal("401 应触发重新登录通知")
+	}
+	if p.client.HasToken() {
+		t.Fatal("401 后应清空 token")
+	}
+	if _, statErr := os.Stat(filepath.Join(p.cacheDir, "hash.mp3.part")); !os.IsNotExist(statErr) {
+		t.Fatal("登录失效不应留下半成品文件")
+	}
+}
+
+func TestParseContentRange(t *testing.T) {
+	cases := []struct {
+		in           string
+		start, total int64
+		ok           bool
+	}{
+		{"bytes 0-99/200", 0, 200, true},
+		{"bytes 100-199/200", 100, 200, true},
+		{"bytes 0-99/*", 0, -1, true},
+		{"bytes */200", 0, 200, true},
+		{"", 0, -1, false},
+		{"garbage", 0, -1, false},
+		{"bytes 5-", 0, -1, false},
+	}
+	for _, c := range cases {
+		start, total, ok := parseContentRange(c.in)
+		if start != c.start || total != c.total || ok != c.ok {
+			t.Fatalf("parseContentRange(%q) = (%d,%d,%v)，期望 (%d,%d,%v)",
+				c.in, start, total, ok, c.start, c.total, c.ok)
+		}
 	}
 }

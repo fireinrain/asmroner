@@ -33,6 +33,7 @@ func newTestModel(t *testing.T) *Model {
 	p := player.New(client, filepath.Join(t.TempDir(), "cache"))
 	m := New(cfg, client, st, p)
 	m.apiReady = true
+	m.authChecked = true
 	return m
 }
 

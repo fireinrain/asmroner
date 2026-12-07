@@ -5,10 +5,19 @@ import (
 	"strings"
 )
 
+const (
+	GuestName     = "guest"
+	GuestPassword = "guest"
+)
+
 func (c *Client) Login(ctx context.Context, name, password string) (LoginResult, error) {
 	var result LoginResult
 	err := c.PostAnonymous(ctx, "auth/me", map[string]string{"name": name, "password": password}, &result)
 	return result, err
+}
+
+func (c *Client) LoginGuest(ctx context.Context) (LoginResult, error) {
+	return c.Login(ctx, GuestName, GuestPassword)
 }
 
 func (c *Client) Me(ctx context.Context) (User, error) {

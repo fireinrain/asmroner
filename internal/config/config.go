@@ -15,6 +15,8 @@ import (
 
 const AppName = "asmroner"
 
+const DefaultAccount = "guest"
+
 type Config struct {
 	Mirror      string  `toml:"mirror"`
 	APIBase     string  `toml:"api_base"`
@@ -91,6 +93,28 @@ func (c Config) MirrorLabel() string {
 		return strings.TrimSuffix(strings.TrimPrefix(base, "https://"), "/api")
 	}
 	return c.Mirror
+}
+
+func (c Config) AccountName() string {
+	name := strings.TrimSpace(c.UserName)
+	if name == "" {
+		return DefaultAccount
+	}
+	return name
+}
+
+func (c Config) IsGuest() bool {
+	return strings.EqualFold(c.AccountName(), DefaultAccount)
+}
+
+func (c *Config) SetSession(name, token string) {
+	c.UserName = strings.TrimSpace(name)
+	c.Token = strings.TrimSpace(token)
+}
+
+func (c *Config) ClearSession() {
+	c.UserName = ""
+	c.Token = ""
 }
 
 // HomeDir 返回 asmroner 的统一数据目录，默认是 ~/.asmroner。

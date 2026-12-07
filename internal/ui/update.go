@@ -76,9 +76,19 @@ func (m *Model) handleAPIProbe(msg apiProbeMsg) tea.Cmd {
 	m.setupRequired = false
 	m.setupReason = ""
 	m.lastErr = ""
+	m.guestFailed = false
 	m.setStatus("API 连通正常：" + msg.mirror)
 	after := m.probeAfter
 	m.probeAfter = nil
+	if !m.authChecked {
+		// 首次连通后先完成登录（访客自动登录或校验已有 token），
+		// 被暂存的操作在登录成功后重放，避免未登录状态发起请求。
+		m.authChecked = true
+		m.authPending = true
+		m.probeAfter = after
+		m.loading = true
+		return m.authBootstrapCmd()
+	}
 	if after != nil {
 		return after()
 	}
@@ -146,6 +156,26 @@ func (m *Model) noteNetworkFailure(err error) bool {
 	return false
 }
 
+// authGate 拦截 token 失效错误：清空登录态并等待后台重新登录，成功后自动刷新当前页面。
+// 返回的 cmd 非空时表示需要重新拉取数据，handled 为 true 表示调用方不再展示错误提示。
+func (m *Model) authGate(err error) (tea.Cmd, bool) {
+	if err == nil || !api.IsUnauthorized(err) {
+		return nil, false
+	}
+	m.user.LoggedIn = false
+	if !m.client.HasToken() {
+		m.loading = true
+		if m.authPending {
+			return nil, true
+		}
+		// 未持有 token 时请求必然被拒，这里主动触发一次重新登录，
+		// 避免只依赖 InvalidateToken 事件而出现无人接管的挂起状态。
+		return m.handleAuthExpired(), true
+	}
+	// token 已在并发请求期间刷新成功，本次 401 属于过期响应，直接重新拉取即可。
+	return m.refreshCurrent(), true
+}
+
 // networkFailureToast 生成网络失败提示，引导用户进入设置页处理代理。
 func (m *Model) networkFailureToast(prefix string, err error) {
 	m.setToast(prefix + "：" + m.probeFailureHint(err) + "（按 4 打开设置页）")
@@ -183,6 +213,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case detailLoadedMsg:
 		return m.handleDetailLoaded(msg)
 	case playlistsLoadedMsg:
+		if cmd, handled := m.authGate(msg.err); handled {
+			return m, cmd
+		}
 		m.loading = false
 		if msg.err != nil {
 			if m.noteNetworkFailure(msg.err) {
@@ -204,6 +237,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case reviewsLoadedMsg:
+		if cmd, handled := m.authGate(msg.err); handled {
+			return m, cmd
+		}
 		m.loading = false
 		if msg.err != nil {
 			if m.noteNetworkFailure(msg.err) {
@@ -258,28 +294,84 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case loginDoneMsg:
-		m.loading = false
+		if !msg.background {
+			m.loading = false
+		}
 		if msg.err != nil {
+			m.authPending = false
+			m.user.LoggedIn = false
 			if m.noteNetworkFailure(msg.err) {
 				m.networkFailureToast("登录失败", msg.err)
 			} else {
 				m.setToast("登录失败：" + describeErr(msg.err))
 			}
-			m.mode = modeLogin
+			if !msg.background {
+				m.mode = modeLogin
+			}
 			return m, nil
 		}
+		m.authPending = false
+		m.guestFailed = false
 		m.client.SetToken(msg.token)
-		m.cfg.Token = msg.token
-		m.cfg.UserName = msg.user.Name
+		name := strings.TrimSpace(msg.name)
+		if name == "" || strings.EqualFold(name, config.DefaultAccount) {
+			// 访客模式不落库用户名，仅保存 token，后续启动默认仍走匿名登录。
+			name = ""
+		}
+		m.cfg.SetSession(name, msg.token)
 		m.saveConfig()
 		m.user = msg.user
+		if strings.TrimSpace(m.user.Name) == "" {
+			m.user.Name = msg.name
+		}
 		m.user.LoggedIn = true
-		m.setStatus("已登录：" + msg.user.Name)
-		m.mode = modeBrowse
-		m.page = 1
-		m.loading = true
-		return m, m.loadWorksCmd(m.listSource, 1)
+		m.setStatus("已登录：" + m.user.Name)
+		if track := m.pendingPlay; track != nil {
+			m.pendingPlay = nil
+			if idx := m.indexOfTrack(*track); idx >= 0 {
+				m.setStatus("登录已恢复，正在继续播放 " + track.Title)
+				return m, m.playQueueAt(idx, 0)
+			}
+		}
+		if after := m.probeAfter; after != nil {
+			m.probeAfter = nil
+			return m, after()
+		}
+		if msg.background {
+			if m.mode == modeLogin {
+				m.mode = modeBrowse
+				m.page = 1
+			}
+			return m, m.refreshCurrent()
+		}
+		m.mode = m.authReturn
+		m.authReturn = modeBrowse
+		return m, m.refreshCurrent()
+	case authExpiredMsg:
+		return m, m.handleAuthExpired()
+	case loginRequiredMsg:
+		m.authPending = false
+		if msg.expired {
+			m.promptLogin("登录状态已失效，请重新输入密码")
+		} else {
+			m.promptLogin("账户 " + msg.name + " 尚未登录，请输入密码")
+		}
+		return m, nil
+	case authFailedMsg:
+		m.authPending = false
+		if msg.guest {
+			m.guestFailed = true
+			m.loading = false
+			m.setStatus("访客自动登录失败，可按 5 手动登录，或按 4 检查网络与代理")
+		} else {
+			m.setToast("自动登录失败：" + describeErr(msg.err))
+			m.promptLogin("自动登录失败，请重新输入密码")
+		}
+		return m, nil
 	case actionDoneMsg:
+		if cmd, handled := m.authGate(msg.err); handled {
+			return m, cmd
+		}
 		m.loading = false
 		if msg.err != nil {
 			if m.noteNetworkFailure(msg.err) {
@@ -332,6 +424,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleWorksLoaded(msg worksLoadedMsg) (tea.Model, tea.Cmd) {
+	if cmd, handled := m.authGate(msg.err); handled {
+		return m, cmd
+	}
 	m.loading = false
 	if msg.err != nil {
 		if m.noteNetworkFailure(msg.err) {
@@ -586,10 +681,51 @@ func (m *Model) updatePicker(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *Model) promptLogin(hint string) tea.Cmd {
+	m.loginHint = hint
+	if m.mode == modeLogin {
+		return nil
+	}
+	m.authReturn = m.mode
+	m.mode = modeLogin
+	m.loginFocus = 1
+	m.loginName.SetValue(m.cfg.AccountName())
+	m.loginName.Blur()
+	m.loginPass.SetValue("")
+	m.loginPass.Focus()
+	return textinput.Blink
+}
+
+func (m *Model) handleAuthExpired() tea.Cmd {
+	wait := waitAuthEvent(m.authEvents)
+	if m.authPending {
+		return wait
+	}
+	if m.client.HasToken() {
+		// 登录态已在并发流程中恢复，重复的失效事件直接忽略。
+		return wait
+	}
+	if m.cfg.IsGuest() {
+		if m.guestFailed {
+			m.loading = false
+			m.setToast("访客自动登录失败，请按 5 打开账户页手动登录，或按 4 检查网络与代理")
+			return wait
+		}
+		m.authPending = true
+		m.user.LoggedIn = false
+		m.setStatus("登录状态已失效，正在重新登录访客账号…")
+		return tea.Batch(wait, m.authBootstrapCmd())
+	}
+	m.user.LoggedIn = false
+	return tea.Batch(wait, m.promptLogin("登录状态已失效，请重新输入密码"))
+}
+
 func (m *Model) updateLogin(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
-		m.mode = modeBrowse
+		m.mode = m.authReturn
+		m.authReturn = modeBrowse
+		m.loginHint = ""
 		m.loginName.Blur()
 		m.loginPass.Blur()
 		return m, nil
@@ -607,13 +743,20 @@ func (m *Model) updateLogin(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "enter":
 		name := strings.TrimSpace(m.loginName.Value())
 		password := m.loginPass.Value()
-		if name == "" || password == "" {
-			m.setToast("请输入用户名与密码")
+		if name == "" {
+			m.setToast("请输入用户名")
+			return m, nil
+		}
+		if strings.EqualFold(name, config.DefaultAccount) && password == "" {
+			password = api.GuestPassword
+		}
+		if password == "" {
+			m.setToast("请输入密码")
 			return m, nil
 		}
 		login := func() tea.Cmd {
 			m.loading = true
-			return m.loginCmd(name, password)
+			return m.loginCmd(name, password, false)
 		}
 		if cmd := m.gateAPI(login); cmd != nil {
 			return m, cmd
@@ -739,14 +882,23 @@ func (m *Model) openMode(target mode) tea.Cmd {
 		}
 		return nil
 	case modeLogin:
-		m.mode = modeLogin
-		m.loginFocus = 0
-		m.loginName.SetValue(m.cfg.UserName)
-		m.loginPass.SetValue("")
-		m.loginName.Focus()
-		return textinput.Blink
+		return m.openLoginPage()
 	}
 	return nil
+}
+
+// openLoginPage 打开账户页：用户名预填当前账户（未设置时显示访客名），密码始终留空。
+func (m *Model) openLoginPage() tea.Cmd {
+	if m.mode != modeLogin {
+		m.authReturn = m.mode
+	}
+	m.mode = modeLogin
+	m.loginFocus = 0
+	m.loginHint = ""
+	m.loginName.SetValue(m.cfg.AccountName())
+	m.loginPass.SetValue("")
+	m.loginName.Focus()
+	return textinput.Blink
 }
 
 // clickBody 把主体区域的点击换算成具体条目并选中。
@@ -870,12 +1022,7 @@ func (m *Model) updateKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "5":
-		m.mode = modeLogin
-		m.loginFocus = 0
-		m.loginName.SetValue(m.cfg.UserName)
-		m.loginPass.SetValue("")
-		m.loginName.Focus()
-		return m, textinput.Blink
+		return m, m.openLoginPage()
 	case "/":
 		m.searching = true
 		m.searchInput.SetValue("")
@@ -1042,14 +1189,17 @@ func (m *Model) settingsRows() []settingRow {
 		mirror = m.cfg.APIBase
 	}
 	user := "未登录"
-	if m.client.HasToken() {
-		user = m.user.Name
-		if user == "" {
-			user = m.cfg.UserName
+	switch {
+	case m.user.LoggedIn && m.cfg.IsGuest():
+		user = "guest（访客自动登录）"
+	case m.user.LoggedIn:
+		user = m.cfg.AccountName()
+		if name := strings.TrimSpace(m.user.Name); name != "" {
+			user = name
 		}
-		if user == "" {
-			user = "已登录"
-		}
+		user += "（自定义账户）"
+	case m.client.HasToken():
+		user = "登录状态待校验"
 	}
 	cacheLimit := "不限制"
 	if m.player.CacheLimit() > 0 {
@@ -1408,10 +1558,7 @@ func (m *Model) cycleTab(delta int) tea.Cmd {
 			m.page = 1
 			return m.loadWorksCmd(sourceReviews, 1)
 		case modeLogin:
-			m.loginFocus = 0
-			m.loginName.SetValue(m.cfg.UserName)
-			m.loginName.Focus()
-			return textinput.Blink
+			return m.openLoginPage()
 		}
 		return nil
 	}
@@ -2035,6 +2182,7 @@ func (m *Model) refreshCurrent() tea.Cmd {
 		m.loading = true
 		return m.loadPlaylistsCmd()
 	case modeSettings:
+		m.loading = false
 		if size, err := m.player.CacheSize(); err == nil {
 			m.cacheBytes = size
 		}
@@ -2277,17 +2425,16 @@ func (m *Model) runCommand(line string) tea.Cmd {
 			m.setStatus("缓存上限已设置为 " + m.cfg.CacheMax)
 		}
 	case "login":
-		m.mode = modeLogin
-		m.loginFocus = 0
-		m.loginName.Focus()
-		return textinput.Blink
+		return m.openLoginPage()
 	case "logout":
+		m.cfg.ClearSession()
 		m.client.SetToken("")
-		m.cfg.Token = ""
-		m.cfg.UserName = ""
 		m.saveConfig()
 		m.user = api.User{}
-		m.setStatus("已退出登录")
+		m.authPending = true
+		m.loading = true
+		m.setStatus("已退出登录，正在切换到访客模式…")
+		return tea.Batch(m.authBootstrapCmd(), waitAuthEvent(m.authEvents))
 	case "repeat":
 		switch rest {
 		case "one":

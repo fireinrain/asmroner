@@ -108,16 +108,16 @@ func (m *Model) barLine(left, right string, style lipgloss.Style) string {
 
 func (m *Model) headerRight() string {
 	var parts []string
-	if m.client.HasToken() {
+	switch {
+	case m.client.HasToken() && m.cfg.IsGuest():
+		parts = append(parts, m.styles.Success.Render("● guest"))
+	case m.client.HasToken():
 		name := m.user.Name
 		if name == "" {
-			name = m.cfg.UserName
-		}
-		if name == "" {
-			name = "已登录"
+			name = m.cfg.AccountName()
 		}
 		parts = append(parts, m.styles.Success.Render("● "+name))
-	} else {
+	default:
 		parts = append(parts, m.styles.Muted.Render("○ 未登录"))
 	}
 	parts = append(parts, m.styles.Muted.Render(m.cfg.MirrorLabel()))
@@ -876,11 +876,26 @@ func (m *Model) loginView(height int) string {
 		b.WriteString("  " + m.styles.Muted.Render(strings.Repeat("•", len(m.loginPass.Value()))) + "\n")
 	}
 	b.WriteString("\n  tab 切换字段 · enter 登录 · esc 返回\n")
-	b.WriteString("  登录后可使用音轨播放、评分、收藏、收听状态等功能\n")
-	if m.user.LoggedIn {
-		b.WriteString("\n  " + m.styles.Success.Render("当前已登录："+m.user.Name) + "\n")
+	if m.loginHint != "" {
+		b.WriteString("  " + m.styles.Warning.Render(m.loginHint) + "\n")
 	}
-	return m.panel("登录 asmr.one", b.String(), m.width, height, true)
+	if m.cfg.IsGuest() {
+		b.WriteString("  当前为访客模式：用户名 guest、密码留空即可直接登录\n")
+	} else {
+		b.WriteString("  当前账户 " + m.cfg.AccountName() + "：密码不会被保存，登录后仅记住用户名与 token\n")
+	}
+	b.WriteString("  登录后可使用音轨播放、评分、收藏、收听状态等功能\n")
+	switch {
+	case m.user.LoggedIn && m.cfg.IsGuest():
+		b.WriteString("\n  " + m.styles.Success.Render("当前已以访客 guest 登录") + "\n")
+	case m.user.LoggedIn:
+		name := m.user.Name
+		if name == "" {
+			name = m.cfg.AccountName()
+		}
+		b.WriteString("\n  " + m.styles.Success.Render("当前已登录："+name) + "\n")
+	}
+	return m.panel("账户 · asmr.one", b.String(), m.width, height, true)
 }
 
 func (m *Model) pickerPanel(height int) string {

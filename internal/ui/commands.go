@@ -58,8 +58,22 @@ type subtitleLoadedMsg struct {
 }
 
 type loginDoneMsg struct {
-	token string
-	user  api.User
+	token      string
+	user       api.User
+	name       string
+	background bool
+	err        error
+}
+
+type loginRequiredMsg struct {
+	name    string
+	expired bool
+}
+
+type authExpiredMsg struct{}
+
+type authFailedMsg struct {
+	guest bool
 	err   error
 }
 
@@ -81,6 +95,13 @@ func tickCmd() tea.Cmd {
 func waitPlayerEvent(ch <-chan player.Event) tea.Cmd {
 	return func() tea.Msg {
 		return playerEventMsg{ev: <-ch}
+	}
+}
+
+func waitAuthEvent(ch <-chan struct{}) tea.Cmd {
+	return func() tea.Msg {
+		<-ch
+		return authExpiredMsg{}
 	}
 }
 
@@ -251,16 +272,52 @@ func subtitleRemoteURL(base, src string) string {
 	return u.Scheme + "://" + u.Host + trimmed
 }
 
-func (m *Model) loginCmd(name, password string) tea.Cmd {
+func (m *Model) loginCmd(name, password string, background bool) tea.Cmd {
 	client := m.client
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		result, err := client.Login(ctx, name, password)
 		if err != nil {
-			return loginDoneMsg{err: err}
+			return loginDoneMsg{err: err, name: name, background: background}
 		}
-		return loginDoneMsg{token: result.Token, user: result.User}
+		return loginDoneMsg{token: result.Token, user: result.User, name: name, background: background}
+	}
+}
+
+func (m *Model) authBootstrapCmd() tea.Cmd {
+	client := m.client
+	token := client.Token()
+	name := m.cfg.AccountName()
+	guest := m.cfg.IsGuest()
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		expired := false
+		if token != "" {
+			user, err := client.Me(ctx)
+			switch {
+			case err == nil:
+				if user.Name == "" {
+					user.Name = name
+				}
+				user.LoggedIn = true
+				return loginDoneMsg{token: token, user: user, name: user.Name, background: true}
+			case api.IsUnauthorized(err):
+				expired = true
+				client.SetToken("")
+			default:
+				return authFailedMsg{guest: guest, err: err}
+			}
+		}
+		if guest {
+			result, err := client.LoginGuest(ctx)
+			if err != nil {
+				return authFailedMsg{guest: true, err: err}
+			}
+			return loginDoneMsg{token: result.Token, user: result.User, name: api.GuestName, background: true}
+		}
+		return loginRequiredMsg{name: name, expired: expired}
 	}
 }
 

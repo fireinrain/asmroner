@@ -2,6 +2,7 @@ package player
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +27,23 @@ import (
 )
 
 const outputRate = beep.SampleRate(48000)
+
+const (
+	// downloadMaxAttempts 单次播放内最多尝试的下载次数。
+	downloadMaxAttempts = 4
+	// downloadRetryDelay 每次重试前的线性退避基准。
+	downloadRetryDelay = 800 * time.Millisecond
+	// downloadIdleTimeout 连续无数据可读的容忍时长，超时即中断并断点续传。
+	downloadIdleTimeout = 30 * time.Second
+	// downloadBufferSize 流式写入的缓冲大小。
+	downloadBufferSize = 64 * 1024
+)
+
+// errDownloadPermanent 表示重试无法恢复的下载错误（如 403/404）。
+var errDownloadPermanent = errors.New("下载音频失败")
+
+// errDownloadAuth 表示下载地址的 token 已失效，需要重新登录后再试。
+var errDownloadAuth = errors.New("登录已失效")
 
 type Track struct {
 	WorkID   uint32
@@ -504,39 +523,129 @@ func (p *Player) ensureFile(track Track) (string, error) {
 		return "", fmt.Errorf("音轨 %q 没有可用的播放地址", track.Title)
 	}
 	tmp := dest + ".part"
-	out, err := os.Create(tmp)
-	if err != nil {
-		return "", err
+	var lastErr error
+	for attempt := 0; attempt < downloadMaxAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-p.ctx.Done():
+				return "", p.ctx.Err()
+			case <-time.After(time.Duration(attempt) * downloadRetryDelay):
+			}
+		}
+		err := p.downloadOnce(track.URL, tmp)
+		if err == nil {
+			p.mu.Lock()
+			p.buffered = 1
+			p.mu.Unlock()
+			if err := os.Rename(tmp, dest); err != nil {
+				return "", err
+			}
+			p.pruneCache()
+			return dest, nil
+		}
+		lastErr = err
+		if p.ctx.Err() != nil {
+			return "", p.ctx.Err()
+		}
+		if errors.Is(err, errDownloadAuth) {
+			break
+		}
+		if errors.Is(err, errDownloadPermanent) {
+			os.Remove(tmp)
+			break
+		}
 	}
-	req, err := http.NewRequestWithContext(p.ctx, http.MethodGet, track.URL, nil)
+	if lastErr == nil {
+		lastErr = errDownloadPermanent
+	}
+	return "", lastErr
+}
+
+// downloadOnce 以断点续传方式尝试一次下载：已存在的 .part 会从末尾继续，
+// 并通过看护定时器在长时间无数据时中断，交由上层重试。
+func (p *Player) downloadOnce(rawURL, tmp string) error {
+	var offset int64
+	if info, err := os.Stat(tmp); err == nil && info.Size() > 0 {
+		offset = info.Size()
+	}
+
+	ctx, cancel := context.WithCancel(p.ctx)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		out.Close()
-		os.Remove(tmp)
-		return "", err
+		return err
 	}
 	req.Header.Set("User-Agent", p.client.UserAgent())
+	// 关闭压缩，避免编码后的长度与 Range 偏移错位。
+	req.Header.Set("Accept-Encoding", "identity")
+	if offset > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+	}
+
 	resp, err := p.client.HTTPClient().Do(req)
 	if err != nil {
-		out.Close()
-		os.Remove(tmp)
-		return "", fmt.Errorf("下载音频失败: %w", err)
+		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		out.Close()
-		os.Remove(tmp)
-		return "", fmt.Errorf("下载音频失败: HTTP %d", resp.StatusCode)
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+		// 服务端不支持断点续传，丢弃本地进度从头开始。
+		if offset > 0 {
+			if err := os.Truncate(tmp, 0); err != nil {
+				return err
+			}
+			offset = 0
+		}
+	case http.StatusPartialContent:
+		start, _, ok := parseContentRange(resp.Header.Get("Content-Range"))
+		if ok && start != offset {
+			if err := os.Truncate(tmp, 0); err != nil {
+				return err
+			}
+			return fmt.Errorf("下载音频失败: 断点区间不匹配（期望 %d，实际 %d）", offset, start)
+		}
+	case http.StatusRequestedRangeNotSatisfiable:
+		// 416 且总长度与本地一致，说明上次已下载完整，只差重命名。
+		if _, total, ok := parseContentRange(resp.Header.Get("Content-Range")); ok && total == offset {
+			return nil
+		}
+		if err := os.Truncate(tmp, 0); err != nil {
+			return err
+		}
+		return fmt.Errorf("下载音频失败: HTTP %d", resp.StatusCode)
+	case http.StatusUnauthorized, http.StatusForbidden:
+		p.client.InvalidateToken()
+		return fmt.Errorf("%w: %w", errDownloadAuth, &api.APIError{Status: resp.StatusCode, Body: "token expired", Method: http.MethodGet, URL: rawURL})
+	default:
+		return fmt.Errorf("%w: HTTP %d", errDownloadPermanent, resp.StatusCode)
 	}
+
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+
 	total := resp.ContentLength
-	var written int64
-	buf := make([]byte, 64*1024)
+	if resp.StatusCode == http.StatusPartialContent {
+		if _, t, ok := parseContentRange(resp.Header.Get("Content-Range")); ok && t > 0 {
+			total = t
+		}
+	}
+
+	written := offset
+	watchdog := time.AfterFunc(downloadIdleTimeout, cancel)
+	defer watchdog.Stop()
+
+	buf := make([]byte, downloadBufferSize)
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
+			watchdog.Reset(downloadIdleTimeout)
 			if _, err := out.Write(buf[:n]); err != nil {
-				out.Close()
-				os.Remove(tmp)
-				return "", err
+				return err
 			}
 			written += int64(n)
 			if total > 0 {
@@ -546,26 +655,47 @@ func (p *Player) ensureFile(track Track) (string, error) {
 			}
 		}
 		if readErr == io.EOF {
-			break
+			return nil
 		}
 		if readErr != nil {
-			out.Close()
-			os.Remove(tmp)
-			return "", fmt.Errorf("下载音频中断: %w", readErr)
+			return fmt.Errorf("下载音频中断: %w", readErr)
 		}
 	}
-	if err := out.Close(); err != nil {
-		os.Remove(tmp)
-		return "", err
+}
+
+// parseContentRange 解析 Content-Range（如 "bytes 100-199/12345" 或 "bytes */12345"），
+// total 未知时返回 -1。
+func parseContentRange(header string) (start, total int64, ok bool) {
+	header = strings.TrimSpace(header)
+	if !strings.HasPrefix(header, "bytes ") {
+		return 0, -1, false
 	}
-	p.mu.Lock()
-	p.buffered = 1
-	p.mu.Unlock()
-	if err := os.Rename(tmp, dest); err != nil {
-		return "", err
+	rest := strings.TrimPrefix(header, "bytes ")
+	slash := strings.Index(rest, "/")
+	if slash < 0 {
+		return 0, -1, false
 	}
-	p.pruneCache()
-	return dest, nil
+	rangePart, sizePart := rest[:slash], rest[slash+1:]
+	total = -1
+	if sizePart != "*" {
+		n, err := strconv.ParseInt(sizePart, 10, 64)
+		if err != nil {
+			return 0, -1, false
+		}
+		total = n
+	}
+	if rangePart == "*" {
+		return 0, total, true
+	}
+	dash := strings.Index(rangePart, "-")
+	if dash < 0 {
+		return 0, -1, false
+	}
+	n, err := strconv.ParseInt(rangePart[:dash], 10, 64)
+	if err != nil {
+		return 0, -1, false
+	}
+	return n, total, true
 }
 
 func extensionOf(rawURL string) string {
