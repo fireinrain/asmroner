@@ -1334,7 +1334,7 @@ func (m *Model) helpPanel(width, height int) string {
 		{"导航", "1 浏览  2 最近  3 热门  4 随心听  5 分类  6 播放列表  7 收藏  8 设置  9 账户  tab 循环切标签  ←/→ 翻页  / 搜索  F 筛选  J 定位  : 命令"},
 		{"随心听", "4 打开随心听页  enter 随机挑选作品  j/k 选音轨  enter 播放选中  N 换一部  t/T 分类  a 加入默认播放列表  A 标记想听  R 开启/关闭"},
 		{"列表", "j/k 或 ↑/↓ 上下  ctrl+d/u 翻页  g/G 首尾  enter 详情  P 播放  v 播放页  a 加入默认播放列表  A 标记想听  ctrl+a 选择其他列表  f 评分  l 收听状态  D 删除评分"},
-		{"最近播放", "2 打开最近播放页（本地记录，未登录可用）  D 清空全部记录（输入 yes 确认，播放断点保留）  :recent clear 同效"},
+		{"最近播放", "2 打开最近播放页（本地记录，未登录可用）  d 移出选中作品  D 清空全部记录  （两者均输入 yes 确认，播放断点保留）  :recent clear 同效清空"},
 		{"排序", "s 切换排序（收藏与播放列表固定按加入时间倒序）  S 切换升降序  ←/→ 或 ctrl+←/→ 翻页"},
 		{"详情", "j/k 或 ↑/↓ 音轨  t/T 切换分类（全部/音频/字幕/图片/文档）  enter 播放  P 全部播放  a 加入默认播放列表  A 标记想听  ctrl+a 选择其他列表  c 封面  esc 返回"},
 		{"播放页", "任意页面按 v 或点击底栏播放信息进入  封面 + 同步字幕（有字幕文件时）  j/k 相似推荐  enter 打开  space 播放/暂停  n/p 切歌  a 加入默认播放列表  A 标记想听  tab 关页并切标签  esc 返回原页面"},
@@ -1545,7 +1545,7 @@ func (m *Model) modeHints() string {
 		}
 		return "j/k 或 ↑/↓ 移动 · 1/2/3 或 ←/→ 切换分组 · F 过滤 · enter 查看 · tab 切标签 · esc 返回"
 	case modeRecent:
-		return "j/k 或 ↑/↓ 移动 · enter 详情 · P 播放 · D 清空记录 · a 加入列表 · A 想听 · esc 返回 · ? 帮助"
+		return "j/k 或 ↑/↓ 移动 · enter 详情 · P 播放 · d 移出本条 · D 清空全部 · a 加入列表 · A 想听 · esc 返回 · ? 帮助"
 	case modeRadio:
 		if m.radio {
 			return "j/k 选音轨 · enter 播放选中 · N 换一部 · t/T 分类 · a 加入列表 · A 想听 · R 停止 · tab 切标签 · esc 返回"

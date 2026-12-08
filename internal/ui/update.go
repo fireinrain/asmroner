@@ -2189,11 +2189,53 @@ func (m *Model) openRecent() tea.Cmd {
 func (m *Model) promptClearRecent() tea.Cmd {
 	// 只有站在最近播放页时 m.works 才是 history 记录，其他页面无法据此判断是否为空。
 	if m.mode == modeRecent && len(m.works) == 0 {
-		m.setStatus("最近播放已经是空的")
+		m.setToast("最近播放已经是空的")
 		return nil
 	}
 	m.openPrompt("clear-recent", "清空最近播放记录？输入 yes 确认")
 	return textinput.Blink
+}
+
+// promptRemoveRecent 单条移除前先确认，提示里带上编号便于核对目标作品。
+func (m *Model) promptRemoveRecent() tea.Cmd {
+	work, ok := m.currentWork()
+	if !ok {
+		return nil
+	}
+	m.openPrompt("remove-recent", fmt.Sprintf("从最近播放移除 %s？输入 yes 确认", api.FormatWorkID(work.ID)))
+	return textinput.Blink
+}
+
+// removeRecentWork 把单个作品从最近播放列表移出，播放断点保留。
+func (m *Model) removeRecentWork(work api.Work) tea.Cmd {
+	ctx, cancel := m.storeCtx()
+	removed, err := m.store.RemovePlayedWork(ctx, work.ID)
+	cancel()
+	if err != nil {
+		m.storeFailed("移出最近播放", err)
+		return nil
+	}
+	if !removed {
+		m.setToast("该作品已不在最近播放")
+		return nil
+	}
+	// 直接在当前列表里剔除，避免整页重载带来的闪烁与光标跳回顶部。
+	for i, w := range m.works {
+		if w.ID == work.ID {
+			m.works = append(m.works[:i], m.works[i+1:]...)
+			break
+		}
+	}
+	if m.cursor >= len(m.works) {
+		m.cursor = len(m.works) - 1
+	}
+	if m.cursor < 0 {
+		m.cursor = 0
+	}
+	m.ensureVisible()
+	m.refreshCover()
+	m.setStatus(fmt.Sprintf("已移出 %s，播放断点已保留", api.FormatWorkID(work.ID)))
+	return m.maybeLoadCover()
 }
 
 // clearRecent 清空本地最近播放记录；播放进度断点会保留，下次点播仍能续播。
@@ -2582,6 +2624,9 @@ func (m *Model) updateListKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.mode == modePlaylistWorks {
 			m.openPrompt("delete-playlist", "删除当前播放列表？输入 yes 确认")
 			return m, textinput.Blink
+		}
+		if m.mode == modeRecent {
+			return m, m.promptRemoveRecent()
 		}
 	case "D":
 		if m.mode == modeReviews {
@@ -3059,6 +3104,16 @@ func (m *Model) applyPrompt(action, value string) tea.Cmd {
 			return nil
 		}
 		return m.clearRecent()
+	case "remove-recent":
+		if strings.ToLower(value) != "yes" {
+			m.setToast("已取消移除")
+			return nil
+		}
+		work, ok := m.currentWork()
+		if !ok {
+			return nil
+		}
+		return m.removeRecentWork(work)
 	case "uninstall":
 		tokens := strings.Fields(strings.ToLower(value))
 		if len(tokens) == 0 || tokens[0] != "yes" {

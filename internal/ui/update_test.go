@@ -1153,6 +1153,8 @@ func drainCmd(t *testing.T, m *Model, cmd tea.Cmd) {
 
 func seedRecent(t *testing.T, m *Model) []api.Work {
 	t.Helper()
+	// 关掉封面加载，避免测试真的去请求远端图片。
+	m.coverOn = false
 	works := sampleWorks()
 	ctx := context.Background()
 	if err := m.store.UpsertWorks(ctx, works); err != nil {
@@ -1234,8 +1236,105 @@ func TestRecentClearEmptyShowsStatus(t *testing.T) {
 	if m.prompting {
 		t.Fatal("列表为空时不应弹出确认框")
 	}
-	if !strings.Contains(m.status, "已经是空的") {
-		t.Fatalf("status = %q，期望提示列表已空", m.status)
+	if !strings.Contains(m.toast, "已经是空的") {
+		t.Fatalf("toast = %q，期望提示列表已空", m.toast)
+	}
+}
+
+// TestRecentRemoveByLowercaseD 小写 d 移除光标所在的作品，其余记录保留。
+func TestRecentRemoveByLowercaseD(t *testing.T) {
+	m := newTestModel(t)
+	works := seedRecent(t, m)
+	drainCmd(t, m, m.openRecent())
+	if len(m.works) != 2 {
+		t.Fatalf("最近播放应有 2 条，实际 %d", len(m.works))
+	}
+
+	m.Update(keyMsg("d"))
+	if !m.prompting || m.promptAction != "remove-recent" {
+		t.Fatalf("小写 d 应弹出移除确认框，prompting=%v action=%q", m.prompting, m.promptAction)
+	}
+	target := m.works[m.cursor].ID
+	if !strings.Contains(m.promptInput.Placeholder, api.FormatWorkID(target)) {
+		t.Fatalf("确认框应带上目标编号，实际 %q", m.promptInput.Placeholder)
+	}
+	for _, r := range "yes" {
+		m.Update(keyMsg(string(r)))
+	}
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(t, m, cmd)
+
+	if m.mode != modeRecent {
+		t.Fatalf("移除后应停留在最近播放页，实际 %v", m.mode)
+	}
+	if len(m.works) != 1 {
+		t.Fatalf("移除后应剩 1 条，实际 %d", len(m.works))
+	}
+	for _, w := range m.works {
+		if w.ID == target {
+			t.Fatalf("被移除的作品 %s 不应还在列表里", api.FormatWorkID(target))
+		}
+	}
+	played, err := m.store.PlayedWorks(context.Background(), 10)
+	if err != nil {
+		t.Fatalf("played works: %v", err)
+	}
+	if len(played) != 1 || played[0].ID == target {
+		t.Fatalf("库中应只剩另一条记录，实际 %+v", played)
+	}
+	history, ok, err := m.store.LoadHistory(context.Background(), works[0].ID)
+	if err != nil || !ok || history.PositionMS != 30000 {
+		t.Fatalf("单条移除不应丢掉播放断点，ok=%v err=%v history=%+v", ok, err, history)
+	}
+}
+
+// TestRecentRemoveCancelled 取消移除时列表保持不变。
+func TestRecentRemoveCancelled(t *testing.T) {
+	m := newTestModel(t)
+	seedRecent(t, m)
+	drainCmd(t, m, m.openRecent())
+
+	m.Update(keyMsg("d"))
+	for _, r := range "no" {
+		m.Update(keyMsg(string(r)))
+	}
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(t, m, cmd)
+
+	if len(m.works) != 2 {
+		t.Fatalf("取消后记录应保留，实际 %d 条", len(m.works))
+	}
+	if !strings.Contains(m.toast, "已取消移除") {
+		t.Fatalf("toast = %q，期望提示已取消移除", m.toast)
+	}
+}
+
+// TestRecentRemoveLastItemKeepsCursorValid 移除最后一条后光标应回落到有效位置。
+func TestRecentRemoveLastItemKeepsCursorValid(t *testing.T) {
+	m := newTestModel(t)
+	m.coverOn = false
+	works := sampleWorks()
+	ctx := context.Background()
+	if err := m.store.UpsertWorks(ctx, works); err != nil {
+		t.Fatalf("upsert works: %v", err)
+	}
+	if err := m.store.SaveHistory(ctx, store.History{WorkID: works[0].ID, PositionMS: 1000}); err != nil {
+		t.Fatalf("save history: %v", err)
+	}
+	drainCmd(t, m, m.openRecent())
+
+	m.Update(keyMsg("d"))
+	for _, r := range "yes" {
+		m.Update(keyMsg(string(r)))
+	}
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(t, m, cmd)
+
+	if len(m.works) != 0 {
+		t.Fatalf("应清空列表，实际 %d 条", len(m.works))
+	}
+	if m.cursor != 0 {
+		t.Fatalf("空列表光标应为 0，实际 %d", m.cursor)
 	}
 }
 

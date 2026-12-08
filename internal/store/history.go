@@ -88,6 +88,34 @@ func (s *Store) ClearHistory(ctx context.Context, workID uint32) error {
 	return nil
 }
 
+// RemovePlayedWork 从最近播放列表移除单个作品，返回该作品是否真的在列表中。
+// 与 ClearPlayedWorks 一致：带进度的记录先转存到 resume_points，断点续播不受影响。
+func (s *Store) RemovePlayedWork(ctx context.Context, workID uint32) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("remove played work %d: %w", workID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO resume_points
+		(work_id, track_index, track_path, track_title, position_ms, duration_ms, updated_at)
+		SELECT work_id, track_index, track_path, track_title, position_ms, duration_ms, updated_at
+		FROM history WHERE work_id = ? AND position_ms > 0`, workID); err != nil {
+		return false, fmt.Errorf("remove played work %d: %w", workID, err)
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM history WHERE work_id = ?`, workID)
+	if err != nil {
+		return false, fmt.Errorf("remove played work %d: %w", workID, err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("remove played work %d: %w", workID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("remove played work %d: %w", workID, err)
+	}
+	return rows > 0, nil
+}
+
 // ClearPlayedWorks 清空最近播放列表，返回被清掉的记录数。
 // 带播放进度的记录先转存到 resume_points，因此清空列表不会让下次续播回到开头。
 func (s *Store) ClearPlayedWorks(ctx context.Context) (int64, error) {

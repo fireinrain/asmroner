@@ -169,6 +169,57 @@ func TestPlayedWorksOrder(t *testing.T) {
 	}
 }
 
+func TestRemovePlayedWorkKeepsResumePoint(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	if err := st.UpsertWorks(ctx, []api.Work{sampleWork(5001), sampleWork(5002)}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if err := st.SaveHistory(ctx, History{WorkID: 5001, TrackIndex: 1, PositionMS: 30000, DurationMS: 100000}); err != nil {
+		t.Fatalf("save history 5001: %v", err)
+	}
+	if err := st.SaveHistory(ctx, History{WorkID: 5002, PositionMS: 2000}); err != nil {
+		t.Fatalf("save history 5002: %v", err)
+	}
+	removed, err := st.RemovePlayedWork(ctx, 5001)
+	if err != nil {
+		t.Fatalf("remove played work: %v", err)
+	}
+	if !removed {
+		t.Fatal("已存在的记录应返回 true")
+	}
+	works, err := st.PlayedWorks(ctx, 10)
+	if err != nil {
+		t.Fatalf("played works: %v", err)
+	}
+	if len(works) != 1 || works[0].ID != 5002 {
+		t.Fatalf("列表应只剩 5002，实际 %+v", works)
+	}
+	history, ok, err := st.LoadHistory(ctx, 5001)
+	if err != nil || !ok || history.PositionMS != 30000 {
+		t.Fatalf("断点应保留，ok=%v err=%v history=%+v", ok, err, history)
+	}
+	if removed, err := st.RemovePlayedWork(ctx, 5002); err != nil || !removed {
+		t.Fatalf("移除带进度的记录应成功，removed=%v err=%v", removed, err)
+	}
+	if _, ok, err := st.LoadHistory(ctx, 5002); err != nil || !ok {
+		t.Fatalf("5002 有进度，断点应转存，ok=%v err=%v", ok, err)
+	}
+	// 无进度的记录不转存断点，移除后应彻底消失。
+	if err := st.SaveHistory(ctx, History{WorkID: 5003, PositionMS: 0}); err != nil {
+		t.Fatalf("save history 5003: %v", err)
+	}
+	if removed, err := st.RemovePlayedWork(ctx, 5003); err != nil || !removed {
+		t.Fatalf("移除无进度记录应成功，removed=%v err=%v", removed, err)
+	}
+	if _, ok, err := st.LoadHistory(ctx, 5003); ok || err != nil {
+		t.Fatalf("无进度记录应彻底清掉，ok=%v err=%v", ok, err)
+	}
+	if removed, err := st.RemovePlayedWork(ctx, 9999); err != nil || removed {
+		t.Fatalf("不存在的记录应返回 false，removed=%v err=%v", removed, err)
+	}
+}
+
 func TestClearPlayedWorksKeepsResumePoint(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
