@@ -88,6 +88,16 @@ func (s *Store) migrate(ctx context.Context) error {
 			PRIMARY KEY (work_id)
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_history_updated ON history(updated_at)`,
+		// 清空最近播放时，带进度的记录会转存到这里，保证断点续播不因清空列表而丢失。
+		`CREATE TABLE IF NOT EXISTS resume_points (
+			work_id INTEGER PRIMARY KEY,
+			track_index INTEGER NOT NULL DEFAULT 0,
+			track_path TEXT NOT NULL DEFAULT '',
+			track_title TEXT NOT NULL DEFAULT '',
+			position_ms INTEGER NOT NULL DEFAULT 0,
+			duration_ms INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL DEFAULT 0
+	)`,
 		`CREATE TABLE IF NOT EXISTS listen_stats (
 			work_id INTEGER PRIMARY KEY,
 			total_seconds INTEGER NOT NULL DEFAULT 0,

@@ -2185,6 +2185,35 @@ func (m *Model) openRecent() tea.Cmd {
 	return m.loadRecentCmd()
 }
 
+// promptClearRecent 清空最近播放前先要求确认，避免误触丢掉整份记录。
+func (m *Model) promptClearRecent() tea.Cmd {
+	// 只有站在最近播放页时 m.works 才是 history 记录，其他页面无法据此判断是否为空。
+	if m.mode == modeRecent && len(m.works) == 0 {
+		m.setStatus("最近播放已经是空的")
+		return nil
+	}
+	m.openPrompt("clear-recent", "清空最近播放记录？输入 yes 确认")
+	return textinput.Blink
+}
+
+// clearRecent 清空本地最近播放记录；播放进度断点会保留，下次点播仍能续播。
+func (m *Model) clearRecent() tea.Cmd {
+	ctx, cancel := m.storeCtx()
+	removed, err := m.store.ClearPlayedWorks(ctx)
+	cancel()
+	if err != nil {
+		m.storeFailed("清空最近播放", err)
+		return nil
+	}
+	m.setStatus(fmt.Sprintf("已清空最近播放 %d 条，播放断点已保留", removed))
+	if m.mode != modeRecent {
+		// 在别的页面执行 :recent clear 时不要重载列表，否则会把当前页内容替换成空列表。
+		return nil
+	}
+	m.loading = true
+	return m.loadRecentCmd()
+}
+
 // openTaxonomy 切换到分类页，首次进入时拉取标签/社团/声优数据。
 func (m *Model) openTaxonomy() tea.Cmd {
 	m.mode = modeTaxonomy
@@ -2566,6 +2595,9 @@ func (m *Model) updateListKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.openPrompt("delete-review", fmt.Sprintf("删除 %s 的评分？输入 yes 确认", api.FormatWorkID(work.ID)))
 			return m, textinput.Blink
+		}
+		if m.mode == modeRecent {
+			return m, m.promptClearRecent()
 		}
 	}
 	return m, nil
@@ -3021,6 +3053,12 @@ func (m *Model) applyPrompt(action, value string) tea.Cmd {
 		}
 		m.loading = true
 		return m.deleteReviewCmd(work.ID)
+	case "clear-recent":
+		if strings.ToLower(value) != "yes" {
+			m.setToast("已取消清空")
+			return nil
+		}
+		return m.clearRecent()
 	case "uninstall":
 		tokens := strings.Fields(strings.ToLower(value))
 		if len(tokens) == 0 || tokens[0] != "yes" {
@@ -3415,8 +3453,11 @@ func (m *Model) runCommand(line string) tea.Cmd {
 		m.loading = true
 		return m.loadWorksCmd(sourcePopular, 1)
 	case "recent", "history":
+		if strings.EqualFold(rest, "clear") || strings.EqualFold(rest, "clean") {
+			return m.promptClearRecent()
+		}
 		if rest != "" {
-			m.setToast("用法：recent")
+			m.setToast("用法：recent | recent clear")
 			return nil
 		}
 		m.rememberTab(modeRecent)

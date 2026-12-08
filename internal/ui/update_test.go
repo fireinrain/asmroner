@@ -14,6 +14,7 @@ import (
 
 	"github.com/fireinrain/asmroner/internal/api"
 	"github.com/fireinrain/asmroner/internal/player"
+	"github.com/fireinrain/asmroner/internal/store"
 )
 
 func keyMsg(s string) tea.KeyMsg {
@@ -1131,5 +1132,138 @@ func TestCommandNpOpensPlayer(t *testing.T) {
 	}
 	if m.mode != modePlaylists {
 		t.Fatalf("np 命令不应改变底层页面，mode = %v", m.mode)
+	}
+}
+
+// drainCmd 同步执行命令并把列表加载结果回灌给模型，便于断言清空后的页面状态。
+func drainCmd(t *testing.T, m *Model, cmd tea.Cmd) {
+	t.Helper()
+	if cmd == nil {
+		return
+	}
+	switch msg := cmd().(type) {
+	case tea.BatchMsg:
+		for _, sub := range msg {
+			drainCmd(t, m, sub)
+		}
+	case worksLoadedMsg:
+		m.Update(msg)
+	}
+}
+
+func seedRecent(t *testing.T, m *Model) []api.Work {
+	t.Helper()
+	works := sampleWorks()
+	ctx := context.Background()
+	if err := m.store.UpsertWorks(ctx, works); err != nil {
+		t.Fatalf("upsert works: %v", err)
+	}
+	if err := m.store.SaveHistory(ctx, store.History{WorkID: works[0].ID, TrackIndex: 1, PositionMS: 30000, DurationMS: 100000}); err != nil {
+		t.Fatalf("save history: %v", err)
+	}
+	if err := m.store.SaveHistory(ctx, store.History{WorkID: works[1].ID, TrackIndex: 0, PositionMS: 5000}); err != nil {
+		t.Fatalf("save history: %v", err)
+	}
+	return works
+}
+
+// TestRecentClearByKey D 键应弹出确认框，输入 yes 后清空最近播放列表。
+func TestRecentClearByKey(t *testing.T) {
+	m := newTestModel(t)
+	works := seedRecent(t, m)
+	drainCmd(t, m, m.openRecent())
+	if len(m.works) != 2 {
+		t.Fatalf("最近播放应有 2 条，实际 %d", len(m.works))
+	}
+
+	m.Update(keyMsg("D"))
+	if !m.prompting || m.promptAction != "clear-recent" {
+		t.Fatalf("D 键应弹出清空确认框，prompting=%v action=%q", m.prompting, m.promptAction)
+	}
+	for _, r := range "yes" {
+		m.Update(keyMsg(string(r)))
+	}
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(t, m, cmd)
+
+	if m.mode != modeRecent {
+		t.Fatalf("清空后应停留在最近播放页，实际 %v", m.mode)
+	}
+	if len(m.works) != 0 {
+		t.Fatalf("清空后列表应为空，实际 %d 条", len(m.works))
+	}
+	played, err := m.store.PlayedWorks(context.Background(), 10)
+	if err != nil {
+		t.Fatalf("played works: %v", err)
+	}
+	if len(played) != 0 {
+		t.Fatalf("清空后最近播放记录应为空，实际 %d 条", len(played))
+	}
+	history, ok, err := m.store.LoadHistory(context.Background(), works[0].ID)
+	if err != nil || !ok || history.PositionMS != 30000 {
+		t.Fatalf("清空列表不应丢掉播放断点，ok=%v err=%v history=%+v", ok, err, history)
+	}
+}
+
+// TestRecentClearCancelled 确认框输入非 yes 时保留记录。
+func TestRecentClearCancelled(t *testing.T) {
+	m := newTestModel(t)
+	seedRecent(t, m)
+	drainCmd(t, m, m.openRecent())
+
+	m.Update(keyMsg("D"))
+	for _, r := range "no" {
+		m.Update(keyMsg(string(r)))
+	}
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(t, m, cmd)
+
+	if len(m.works) != 2 {
+		t.Fatalf("取消后记录应保留，实际 %d 条", len(m.works))
+	}
+	if !strings.Contains(m.toast, "已取消清空") {
+		t.Fatalf("toast = %q，期望提示已取消清空", m.toast)
+	}
+}
+
+// TestRecentClearEmptyShowsStatus 列表已空时按 D 只给提示，不弹确认框。
+func TestRecentClearEmptyShowsStatus(t *testing.T) {
+	m := newTestModel(t)
+	drainCmd(t, m, m.openRecent())
+	m.Update(keyMsg("D"))
+	if m.prompting {
+		t.Fatal("列表为空时不应弹出确认框")
+	}
+	if !strings.Contains(m.status, "已经是空的") {
+		t.Fatalf("status = %q，期望提示列表已空", m.status)
+	}
+}
+
+// TestCommandRecentClear 命令行 :recent clear 与 D 键共用确认流程。
+func TestCommandRecentClear(t *testing.T) {
+	m := loadedBrowseModel(t)
+	seedRecent(t, m)
+	m.runCommand("recent clear")
+	if !m.prompting || m.promptAction != "clear-recent" {
+		t.Fatalf("命令应弹出清空确认框，prompting=%v action=%q", m.prompting, m.promptAction)
+	}
+	for _, r := range "yes" {
+		m.Update(keyMsg(string(r)))
+	}
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(t, m, cmd)
+
+	if m.mode != modeBrowse {
+		t.Fatalf("在其他页面清空不应切换页面，mode = %v", m.mode)
+	}
+	if len(m.works) != len(sampleWorks()) {
+		t.Fatalf("在其他页面清空不应替换当前列表，实际 %d 条", len(m.works))
+	}
+	played, err := m.store.PlayedWorks(context.Background(), 10)
+	if err != nil {
+		t.Fatalf("played works: %v", err)
+	}
+	if len(played) != 0 {
+		t.Fatalf("记录应被清空，实际 %d 条", len(played))
 	}
 }

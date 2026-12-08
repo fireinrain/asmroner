@@ -169,6 +169,59 @@ func TestPlayedWorksOrder(t *testing.T) {
 	}
 }
 
+func TestClearPlayedWorksKeepsResumePoint(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	if err := st.UpsertWorks(ctx, []api.Work{sampleWork(4001), sampleWork(4002)}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if err := st.SaveHistory(ctx, History{WorkID: 4001, TrackIndex: 2, TrackTitle: "有进度", PositionMS: 45000, DurationMS: 200000}); err != nil {
+		t.Fatalf("save history 4001: %v", err)
+	}
+	if err := st.SaveHistory(ctx, History{WorkID: 4002, TrackIndex: 0, TrackTitle: "无进度", PositionMS: 0}); err != nil {
+		t.Fatalf("save history 4002: %v", err)
+	}
+	removed, err := st.ClearPlayedWorks(ctx)
+	if err != nil {
+		t.Fatalf("clear played works: %v", err)
+	}
+	if removed != 2 {
+		t.Fatalf("cleared = %d, want 2", removed)
+	}
+	works, err := st.PlayedWorks(ctx, 10)
+	if err != nil {
+		t.Fatalf("played works: %v", err)
+	}
+	if len(works) != 0 {
+		t.Fatalf("最近播放应为空，实际 %d 条", len(works))
+	}
+	history, ok, err := st.LoadHistory(ctx, 4001)
+	if err != nil || !ok {
+		t.Fatalf("有进度的记录应保留断点，ok=%v err=%v", ok, err)
+	}
+	if history.TrackIndex != 2 || history.PositionMS != 45000 {
+		t.Fatalf("断点丢失 %+v", history)
+	}
+	if _, ok, err := st.LoadHistory(ctx, 4002); ok || err != nil {
+		t.Fatalf("无进度的记录应彻底清掉，ok=%v err=%v", ok, err)
+	}
+	// 再次播放后应重新回到最近播放列表，并覆盖旧的断点记录。
+	if err := st.SaveHistory(ctx, History{WorkID: 4001, TrackIndex: 4, PositionMS: 1000}); err != nil {
+		t.Fatalf("re-save history: %v", err)
+	}
+	works, err = st.PlayedWorks(ctx, 10)
+	if err != nil {
+		t.Fatalf("played works after re-save: %v", err)
+	}
+	if len(works) != 1 || works[0].ID != 4001 {
+		t.Fatalf("重新播放后最近播放 = %+v", works)
+	}
+	history, ok, err = st.LoadHistory(ctx, 4001)
+	if err != nil || !ok || history.TrackIndex != 4 {
+		t.Fatalf("断点应更新为最新进度，ok=%v err=%v history=%+v", ok, err, history)
+	}
+}
+
 func TestPlaylistOperations(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)

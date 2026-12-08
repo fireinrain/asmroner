@@ -203,7 +203,7 @@ go install github.com/fireinrain/asmroner/cmd/asmroner@latest
 
 | 页面 | 入口 | 说明 |
 | --- | --- | --- |
-| 最近播放 | `2` | 完全基于本地 `history` 表，未登录同样可用，不分页 |
+| 最近播放 | `2` | 完全基于本地 `history` 表，未登录同样可用，不分页；`D` 或 `:recent clear` 可清空全部记录（输入 `yes` 确认，播放断点保留） |
 | 热门推荐 | `3` | 请求 `/api/recommender/popular`，可按关键字过滤 |
 | 分类检索 | `5` | 标签 / 社团 / 声优三组数据本地缓存，`1` `2` `3` 或 `←/→` 切换分组，`F` 过滤（`esc` 先清筛选再退出），`enter` 打开对应作品列表 |
 
@@ -277,7 +277,7 @@ RJ 号、标题、评分、社团、销量、时长、发售日、声优与标�
 | `popular` | `:popular 耳语` | 热门推荐 |
 | `neighbors` | `:neighbors RJ012345` | 相似作品 |
 | `radio` | `:radio` / `:radio off` | 开启 / 关闭随心听 |
-| `recent` | `:recent` | 打开最近播放 |
+| `recent` | `:recent` | 打开最近播放；`:recent clear` 清空全部记录（需 `yes` 确认） |
 | `vote` | `:vote 12 up` | 标签投票（需登录，`up` / `down`） |
 | `sleep` | `:sleep 30` | 睡眠定时（分钟，最后 10 秒淡出；`:sleep off` 取消） |
 | `login` / `logout` | `:logout` | 登录 / 退出登录 |
