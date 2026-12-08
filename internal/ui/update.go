@@ -2200,16 +2200,19 @@ func (m *Model) promptClearRecent() tea.Cmd {
 func (m *Model) promptRemoveRecent() tea.Cmd {
 	work, ok := m.currentWork()
 	if !ok {
+		m.setToast("当前没有可移出的记录")
 		return nil
 	}
 	m.openPrompt("remove-recent", fmt.Sprintf("从最近播放移除 %s？输入 yes 确认", api.FormatWorkID(work.ID)))
+	m.promptWorkID = work.ID
 	return textinput.Blink
 }
 
 // removeRecentWork 把单个作品从最近播放列表移出，播放断点保留。
-func (m *Model) removeRecentWork(work api.Work) tea.Cmd {
+// 按 ID 重建切片而不是就地 append，避免与 m.works 共享底层数组的 m.allWorks 被污染。
+func (m *Model) removeRecentWork(workID uint32) tea.Cmd {
 	ctx, cancel := m.storeCtx()
-	removed, err := m.store.RemovePlayedWork(ctx, work.ID)
+	removed, err := m.store.RemovePlayedWork(ctx, workID)
 	cancel()
 	if err != nil {
 		m.storeFailed("移出最近播放", err)
@@ -2219,23 +2222,22 @@ func (m *Model) removeRecentWork(work api.Work) tea.Cmd {
 		m.setToast("该作品已不在最近播放")
 		return nil
 	}
-	// 直接在当前列表里剔除，避免整页重载带来的闪烁与光标跳回顶部。
-	for i, w := range m.works {
-		if w.ID == work.ID {
-			m.works = append(m.works[:i], m.works[i+1:]...)
-			break
+	remaining := make([]api.Work, 0, len(m.allWorks))
+	for _, w := range m.allWorks {
+		if w.ID == workID {
+			continue
 		}
+		remaining = append(remaining, w)
 	}
-	if m.cursor >= len(m.works) {
-		m.cursor = len(m.works) - 1
+	// 先就地重建可见列表，界面立刻少掉这一条，不闪屏也不跳光标。
+	m.setWorks(remaining)
+	m.setStatus(fmt.Sprintf("已移出 %s，播放断点已保留", api.FormatWorkID(workID)))
+	if m.mode != modeRecent {
+		return m.maybeLoadCover()
 	}
-	if m.cursor < 0 {
-		m.cursor = 0
-	}
-	m.ensureVisible()
-	m.refreshCover()
-	m.setStatus(fmt.Sprintf("已移出 %s，播放断点已保留", api.FormatWorkID(work.ID)))
-	return m.maybeLoadCover()
+	// 再从库里重载一次，确保渲染结果与持久化数据严格一致。
+	m.loading = true
+	return tea.Batch(m.loadRecentCmd(), m.maybeLoadCover())
 }
 
 // clearRecent 清空本地最近播放记录；播放进度断点会保留，下次点播仍能续播。
@@ -2983,6 +2985,7 @@ func (m *Model) cycleProgress(work api.Work) tea.Cmd {
 func (m *Model) openPrompt(action, placeholder string) {
 	m.prompting = true
 	m.promptAction = action
+	m.promptWorkID = 0
 	m.promptInput.SetValue("")
 	m.promptInput.Placeholder = placeholder
 	m.promptInput.Focus()
@@ -3109,11 +3112,12 @@ func (m *Model) applyPrompt(action, value string) tea.Cmd {
 			m.setToast("已取消移除")
 			return nil
 		}
-		work, ok := m.currentWork()
-		if !ok {
+		workID := m.promptWorkID
+		m.promptWorkID = 0
+		if workID == 0 {
 			return nil
 		}
-		return m.removeRecentWork(work)
+		return m.removeRecentWork(workID)
 	case "uninstall":
 		tokens := strings.Fields(strings.ToLower(value))
 		if len(tokens) == 0 || tokens[0] != "yes" {

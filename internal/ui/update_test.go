@@ -1255,6 +1255,7 @@ func TestRecentRemoveByLowercaseD(t *testing.T) {
 		t.Fatalf("小写 d 应弹出移除确认框，prompting=%v action=%q", m.prompting, m.promptAction)
 	}
 	target := m.works[m.cursor].ID
+	removedTitle := m.works[m.cursor].Title
 	if !strings.Contains(m.promptInput.Placeholder, api.FormatWorkID(target)) {
 		t.Fatalf("确认框应带上目标编号，实际 %q", m.promptInput.Placeholder)
 	}
@@ -1274,6 +1275,10 @@ func TestRecentRemoveByLowercaseD(t *testing.T) {
 		if w.ID == target {
 			t.Fatalf("被移除的作品 %s 不应还在列表里", api.FormatWorkID(target))
 		}
+	}
+	// 视图必须跟着刷新，被移除的作品不应再被渲染出来。
+	if view := m.View(); strings.Contains(view, removedTitle) {
+		t.Fatalf("视图仍在渲染被移除的作品 %q", removedTitle)
 	}
 	played, err := m.store.PlayedWorks(context.Background(), 10)
 	if err != nil {

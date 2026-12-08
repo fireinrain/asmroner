@@ -100,6 +100,7 @@ type Model struct {
 	prompting         bool
 	promptInput       textinput.Model
 	promptAction      string
+	promptWorkID      uint32
 	picking           bool
 	pickCursor        int
 	pickOffset        int
