@@ -1207,6 +1207,49 @@ func TestRecentClearByKey(t *testing.T) {
 	}
 }
 
+// TestRecentConfirmEnterWithoutYesKeepsPrompt 直接回车不算确认：确认框保留并提示需要输入 yes。
+func TestRecentConfirmEnterWithoutYesKeepsPrompt(t *testing.T) {
+	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 110, Height: 32})
+	seedRecent(t, m)
+	drainCmd(t, m, m.openRecent())
+
+	m.Update(keyMsg("D"))
+	if !m.prompting {
+		t.Fatal("D 键应弹出确认框")
+	}
+	// 打开确认框时就应明确告知要输入 yes，而不是只写 enter 确认。
+	if !strings.Contains(m.toast, "yes") {
+		t.Fatalf("打开确认框应提示输入 yes，实际 toast = %q", m.toast)
+	}
+	if view := m.View(); !strings.Contains(view, "输入 yes") {
+		t.Fatalf("底栏应提示输入 yes，实际视图：\n%s", view)
+	}
+
+	m.Update(keyMsg("enter"))
+	if !m.prompting || m.promptAction != "clear-recent" {
+		t.Fatalf("未输入 yes 回车不应关闭确认框，prompting=%v action=%q", m.prompting, m.promptAction)
+	}
+	if !strings.Contains(m.toast, "需要输入 yes") {
+		t.Fatalf("toast = %q，期望提示需要输入 yes", m.toast)
+	}
+	if len(m.works) != 2 {
+		t.Fatalf("未确认时不应改动列表，实际 %d 条", len(m.works))
+	}
+
+	// 错拼也不应放行，且不应关闭确认框。
+	for _, r := range "yess" {
+		m.Update(keyMsg(string(r)))
+	}
+	m.Update(keyMsg("enter"))
+	if !m.prompting {
+		t.Fatal("错拼输入不应关闭确认框")
+	}
+	if len(m.works) != 2 {
+		t.Fatalf("错拼输入不应改动列表，实际 %d 条", len(m.works))
+	}
+}
+
 // TestRecentClearCancelled 确认框输入非 yes 时保留记录。
 func TestRecentClearCancelled(t *testing.T) {
 	m := newTestModel(t)
@@ -1244,6 +1287,7 @@ func TestRecentClearEmptyShowsStatus(t *testing.T) {
 // TestRecentRemoveByLowercaseD 小写 d 移除光标所在的作品，其余记录保留。
 func TestRecentRemoveByLowercaseD(t *testing.T) {
 	m := newTestModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 110, Height: 32})
 	works := seedRecent(t, m)
 	drainCmd(t, m, m.openRecent())
 	if len(m.works) != 2 {

@@ -1505,7 +1505,12 @@ func (m *Model) viewHintLine(snap player.Snapshot) string {
 		return " " + m.styles.Accent.Render(m.commandInput.View()) + m.styles.Muted.Render("  enter 执行 · esc 取消")
 	}
 	if m.prompting {
-		return " " + m.styles.Accent.Render(m.promptInput.View()) + m.styles.Muted.Render("  enter 确认 · esc 取消")
+		suffix := "  enter 确认 · esc 取消"
+		if promptConfirmActions[m.promptAction] {
+			// 破坏性操作必须显式输入 yes，提示里直接写明，避免用户直接回车。
+			suffix = "  输入 yes 后 enter 确认 · esc 取消"
+		}
+		return " " + m.styles.Accent.Render(m.promptInput.View()) + m.styles.Muted.Render(suffix)
 	}
 	if m.lastErr != "" {
 		return " " + m.styles.Error.Render(truncate(m.lastErr, m.width-2))

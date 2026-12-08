@@ -870,6 +870,12 @@ func (m *Model) updatePromptInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "enter":
 		value := strings.TrimSpace(m.promptInput.Value())
 		action := m.promptAction
+		// 破坏性动作必须显式输入 yes：空输入或错拼时不关闭确认框，避免误以为按键无效。
+		if promptConfirmActions[action] && !promptConfirmed(action, value) && !promptDeclined(value) {
+			m.promptInput.SetValue("")
+			m.setToast("需要输入 yes 才能确认，按 esc 取消")
+			return m, nil
+		}
 		m.prompting = false
 		m.promptInput.Blur()
 		m.promptAction = ""
@@ -2989,6 +2995,46 @@ func (m *Model) openPrompt(action, placeholder string) {
 	m.promptInput.SetValue("")
 	m.promptInput.Placeholder = placeholder
 	m.promptInput.Focus()
+	if promptConfirmActions[action] {
+		m.setToast("请输入 yes 后按 enter 确认，按 esc 取消")
+	}
+}
+
+// promptConfirmActions 列出必须输入 yes 才能执行的破坏性动作。
+// 这类动作直接按 enter 不算确认，避免用户不知道要输入 yes 时误以为按键无效。
+var promptConfirmActions = map[string]bool{
+	"delete-playlist": true,
+	"delete-review":   true,
+	"clear-recent":    true,
+	"remove-recent":   true,
+	"uninstall":       true,
+}
+
+// promptCancelTexts 为确认类动作提供取消文案，保持各动作提示口径一致。
+var promptCancelTexts = map[string]string{
+	"delete-playlist": "已取消删除",
+	"delete-review":   "已取消删除",
+	"clear-recent":    "已取消清空",
+	"remove-recent":   "已取消移除",
+	"uninstall":       "已取消卸载",
+}
+
+// promptConfirmed 判断输入是否构成确认：确认类动作必须以 yes 开头（卸载可带 --all）。
+func promptConfirmed(action, value string) bool {
+	if !promptConfirmActions[action] {
+		return true
+	}
+	fields := strings.Fields(strings.ToLower(value))
+	return len(fields) > 0 && fields[0] == "yes"
+}
+
+// promptDeclined 判断输入是否是明确的拒绝（no / n），用于关闭确认框。
+func promptDeclined(value string) bool {
+	fields := strings.Fields(strings.ToLower(value))
+	if len(fields) == 0 {
+		return false
+	}
+	return fields[0] == "no" || fields[0] == "n"
 }
 
 // promptNetworkActions 列出提交后会立刻发起 API 请求的输入框动作。
@@ -3004,6 +3050,11 @@ var promptNetworkActions = map[string]bool{
 func (m *Model) applyPrompt(action, value string) tea.Cmd {
 	if cmd, ok := strings.CutPrefix(action, "setting:"); ok {
 		return m.runCommand(strings.TrimSpace(cmd + " " + value))
+	}
+	// 确认类动作先判定再触网：取消时不应白白触发 API 探测。
+	if promptConfirmActions[action] && !promptConfirmed(action, value) {
+		m.setToast(promptCancelTexts[action])
+		return nil
 	}
 	if promptNetworkActions[action] && !m.apiReady {
 		return m.gateAPI(func() tea.Cmd { return m.applyPrompt(action, value) })
@@ -3068,10 +3119,6 @@ func (m *Model) applyPrompt(action, value string) tea.Cmd {
 		}
 		return nil
 	case "delete-playlist":
-		if strings.ToLower(value) != "yes" {
-			m.setToast("已取消删除")
-			return nil
-		}
 		if m.mode == modePlaylistWorks && m.playlistID != "" {
 			id := m.playlistID
 			ctx, cancel := m.storeCtx()
@@ -3091,10 +3138,6 @@ func (m *Model) applyPrompt(action, value string) tea.Cmd {
 			return tea.Batch(m.deletePlaylistCmd(playlist.ID), m.loadPlaylistsCmd())
 		}
 	case "delete-review":
-		if strings.ToLower(value) != "yes" {
-			m.setToast("已取消删除")
-			return nil
-		}
 		work, ok := m.currentWork()
 		if !ok {
 			return nil
@@ -3102,16 +3145,8 @@ func (m *Model) applyPrompt(action, value string) tea.Cmd {
 		m.loading = true
 		return m.deleteReviewCmd(work.ID)
 	case "clear-recent":
-		if strings.ToLower(value) != "yes" {
-			m.setToast("已取消清空")
-			return nil
-		}
 		return m.clearRecent()
 	case "remove-recent":
-		if strings.ToLower(value) != "yes" {
-			m.setToast("已取消移除")
-			return nil
-		}
 		workID := m.promptWorkID
 		m.promptWorkID = 0
 		if workID == 0 {
@@ -3120,10 +3155,6 @@ func (m *Model) applyPrompt(action, value string) tea.Cmd {
 		return m.removeRecentWork(workID)
 	case "uninstall":
 		tokens := strings.Fields(strings.ToLower(value))
-		if len(tokens) == 0 || tokens[0] != "yes" {
-			m.setToast("已取消卸载")
-			return nil
-		}
 		purge := false
 		for _, token := range tokens[1:] {
 			if token == "all" || token == "--all" || token == "purge" {
