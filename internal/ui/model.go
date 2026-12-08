@@ -1052,6 +1052,12 @@ func (m *Model) npWork(snap player.Snapshot) uint32 {
 	return snap.Track.WorkID
 }
 
+// hasPlayback 判断是否存在可回到播放页的内容：点播缓冲阶段或播放器已载入音轨。
+// 播放器 Stop 会清空音轨，因此停止后这里返回 false，避免打开空白播放页。
+func (m *Model) hasPlayback(snap player.Snapshot) bool {
+	return m.npTitle != "" || m.npWork(snap) != 0
+}
+
 // ensurePlayingCover 在播放页打开时补齐当前作品的封面，避免重复请求。
 func (m *Model) ensurePlayingCover() tea.Cmd {
 	return m.ensurePlayingCoverFor(m.npWork(m.player.Snapshot()))

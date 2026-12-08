@@ -13,6 +13,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/fireinrain/asmroner/internal/api"
+	"github.com/fireinrain/asmroner/internal/player"
 )
 
 func keyMsg(s string) tea.KeyMsg {
@@ -1015,5 +1016,120 @@ func TestNowPlayingTabClosesOverlayAndSwitches(t *testing.T) {
 	}
 	if m.mode != modeRecent {
 		t.Fatalf("tab 后 mode = %v，期望最近播放", m.mode)
+	}
+}
+
+// TestReturnToPlayerFromAnyPage 覆盖「esc 退出播放页 → tab 切到其他页面 → 再回播放页」的完整路径。
+func TestReturnToPlayerFromAnyPage(t *testing.T) {
+	m := loadedBrowseModel(t)
+	track := player.Track{WorkID: 123456, Title: "第一轨", Path: "track.mp3", URL: "http://127.0.0.1:1/track.mp3"}
+	m.queue = []player.Track{track}
+	if cmd := m.playQueueAt(0, 0); cmd == nil {
+		t.Fatal("点播应返回后台加载命令")
+	}
+	m.Update(keyMsg("esc"))
+	if m.nowPlaying {
+		t.Fatal("esc 应关闭播放页")
+	}
+
+	m.Update(keyMsg("tab"))
+	page := m.mode
+	if page == modeBrowse {
+		t.Fatalf("tab 应切到其他标签，实际仍是 %v", page)
+	}
+
+	m.Update(keyMsg("v"))
+	if !m.nowPlaying {
+		t.Fatal("有播放内容时按 v 应回到播放页")
+	}
+	if m.mode != page {
+		t.Fatalf("打开播放页不应改变底层页面，mode = %v，期望 %v", m.mode, page)
+	}
+
+	m.Update(keyMsg("esc"))
+	if m.nowPlaying {
+		t.Fatal("esc 应关闭播放页")
+	}
+	if m.mode != page {
+		t.Fatalf("关闭播放页后应回到原页面 %v，实际 %v", page, m.mode)
+	}
+}
+
+// TestOpenPlayerWithoutPlayback 没有在播放的内容时不应打开空白播放页。
+func TestOpenPlayerWithoutPlayback(t *testing.T) {
+	m := loadedBrowseModel(t)
+	m.Update(keyMsg("v"))
+	if m.nowPlaying {
+		t.Fatal("没有播放内容时按 v 不应进入播放页")
+	}
+	if !strings.Contains(m.toast, "没有正在播放") {
+		t.Fatalf("toast = %q，期望提示没有正在播放的内容", m.toast)
+	}
+}
+
+// TestMouseClickPlayerLineOpensPlayer 点击底栏播放信息一行等同于按 v。
+func TestMouseClickPlayerLineOpensPlayer(t *testing.T) {
+	m := loadedBrowseModel(t)
+	track := player.Track{WorkID: 123456, Title: "第一轨", Path: "track.mp3", URL: "http://127.0.0.1:1/track.mp3"}
+	m.queue = []player.Track{track}
+	m.playQueueAt(0, 0)
+	m.Update(keyMsg("esc"))
+
+	m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 4, Y: m.bodyHeight() + 1})
+	if !m.nowPlaying {
+		t.Fatal("点击底栏播放信息应进入播放页")
+	}
+}
+
+// TestOpenPlayerKeepsRadioPage 从非随心听页面进入播放页时，esc 应回到原页面而不是跳去随心听。
+func TestOpenPlayerKeepsRadioPage(t *testing.T) {
+	m := loadedBrowseModel(t)
+	m.radio = true
+	m.radioCurrent = sampleWorks()[0]
+	m.npTitle = "第一轨"
+	m.mode = modeSettings
+
+	m.Update(keyMsg("v"))
+	if !m.nowPlaying {
+		t.Fatal("随心听播放中按 v 应进入播放页")
+	}
+	m.Update(keyMsg("esc"))
+	if m.nowPlaying {
+		t.Fatal("esc 应关闭播放页")
+	}
+	if m.mode != modeSettings {
+		t.Fatalf("esc 后 mode = %v，期望回到设置页", m.mode)
+	}
+}
+
+// TestHintLineShowsPlayerEntry 有播放时底栏提示应给出回播放页的入口。
+func TestHintLineShowsPlayerEntry(t *testing.T) {
+	m := loadedBrowseModel(t)
+	track := player.Track{WorkID: 123456, Title: "第一轨", Path: "track.mp3", URL: "http://127.0.0.1:1/track.mp3"}
+	m.queue = []player.Track{track}
+	m.playQueueAt(0, 0)
+	m.Update(keyMsg("esc"))
+
+	view := m.View()
+	if !strings.Contains(view, "v 播放页") {
+		t.Fatal("有播放内容时底栏应提示 v 播放页")
+	}
+}
+
+// TestCommandNpOpensPlayer 命令面板的 np 与按键 v 行为一致。
+func TestCommandNpOpensPlayer(t *testing.T) {
+	m := loadedBrowseModel(t)
+	track := player.Track{WorkID: 123456, Title: "第一轨", Path: "track.mp3", URL: "http://127.0.0.1:1/track.mp3"}
+	m.queue = []player.Track{track}
+	m.playQueueAt(0, 0)
+	m.Update(keyMsg("esc"))
+	m.mode = modePlaylists
+
+	m.runCommand("np")
+	if !m.nowPlaying {
+		t.Fatal("np 命令应进入播放页")
+	}
+	if m.mode != modePlaylists {
+		t.Fatalf("np 命令不应改变底层页面，mode = %v", m.mode)
 	}
 }

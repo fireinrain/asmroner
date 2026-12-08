@@ -1136,6 +1136,13 @@ func (m *Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if m.nowPlaying {
 		return m, nil
 	}
+	// 点击底部播放信息一行等同于按 v：回到播放页。没有播放内容时静默忽略点击。
+	if msg.Y == m.bodyHeight()+1 {
+		if m.hasPlayback(m.player.Snapshot()) {
+			return m, m.openPlayer()
+		}
+		return m, nil
+	}
 	if msg.Y == m.bodyHeight()+2 {
 		return m, m.seekToX(msg.X)
 	}
@@ -1537,11 +1544,7 @@ func (m *Model) updateKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.pageBy(1)
 	case "v":
-		m.nowPlaying = true
-		m.npCoverID = 0
-		m.npCoverW, m.npCoverH = 0, 0
-		m.npCoverLines = nil
-		return m, m.ensurePlayingCover()
+		return m, m.openPlayer()
 	case "[":
 		return m, m.seekBy(-30 * time.Second)
 	case "]":
@@ -1634,14 +1637,30 @@ type settingEntry struct {
 	row    int
 }
 
+// openPlayer 从任意页面回到播放页：有在播放的内容才打开，否则只提示。
+// 播放页只覆盖显示层，不改变当前页面，所以 esc 关闭后仍回到原来那一页。
+func (m *Model) openPlayer() tea.Cmd {
+	if m.nowPlaying {
+		return nil
+	}
+	if !m.hasPlayback(m.player.Snapshot()) {
+		m.setToast("当前没有正在播放的内容，先在列表里按 enter 或 P 点播")
+		return nil
+	}
+	m.nowPlaying = true
+	m.npCoverID = 0
+	m.npCoverW, m.npCoverH = 0, 0
+	m.npCoverLines = nil
+	return m.ensurePlayingCover()
+}
+
 // updateNowPlayingKeys 处理播放页按键：方向键跳转与调音量，空格暂停。
 func (m *Model) updateNowPlayingKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc", "v":
 		m.nowPlaying = false
-		if m.radio {
-			// 随心听播放页返回时保留随心听状态，回到当前作品的音轨列表。
-			m.mode = modeRadio
+		if m.radio && m.mode == modeRadio {
+			// 从随心听页进入播放页时保留随心听状态，回到当前作品的音轨列表。
 			return m, m.ensureRadioSubtitle()
 		}
 		return m, nil
@@ -3172,6 +3191,12 @@ func (m *Model) runCommand(line string) tea.Cmd {
 	case "goto", "play":
 		m.openPrompt("goto", "输入 RJ/VJ/BJ 编号")
 		return textinput.Blink
+	case "np", "now", "playing":
+		if rest != "" {
+			m.setToast("用法：np")
+			return nil
+		}
+		return m.openPlayer()
 	case "vol", "volume":
 		value, err := strconv.Atoi(rest)
 		if err != nil || value < 0 || value > 100 {

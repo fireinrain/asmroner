@@ -31,7 +31,7 @@ func (m *Model) View() string {
 	if rows := m.viewNotices(); len(rows) > 0 {
 		parts = append(parts, rows...)
 	}
-	parts = append(parts, m.viewHintLine())
+	parts = append(parts, m.viewHintLine(snap))
 	lines := strings.Split(strings.Join(parts, "\n"), "\n")
 	if len(lines) > m.height {
 		lines = lines[:m.height]
@@ -1336,10 +1336,10 @@ func (m *Model) helpPanel(width, height int) string {
 		{"列表", "j/k 或 ↑/↓ 上下  ctrl+d/u 翻页  g/G 首尾  enter 详情  P 播放  v 播放页  a 加入默认播放列表  A 标记想听  ctrl+a 选择其他列表  f 评分  l 收听状态  D 删除评分"},
 		{"排序", "s 切换排序（收藏与播放列表固定按加入时间倒序）  S 切换升降序  ←/→ 或 ctrl+←/→ 翻页"},
 		{"详情", "j/k 或 ↑/↓ 音轨  t/T 切换分类（全部/音频/字幕/图片/文档）  enter 播放  P 全部播放  a 加入默认播放列表  A 标记想听  ctrl+a 选择其他列表  c 封面  esc 返回"},
-		{"播放页", "v 打开/esc 关闭  封面 + 同步字幕（有字幕文件时）  j/k 相似推荐  enter 打开  space 播放/暂停  n/p 切歌  a 加入默认播放列表  A 标记想听  tab 关页并切标签"},
+		{"播放页", "任意页面按 v 或点击底栏播放信息进入  封面 + 同步字幕（有字幕文件时）  j/k 相似推荐  enter 打开  space 播放/暂停  n/p 切歌  a 加入默认播放列表  A 标记想听  tab 关页并切标签  esc 返回原页面"},
 		{"播放", "space 播放/暂停  n/p 上/下一首  ←/→ 5秒  [/] 30秒  ↑/↓ 音量  m 静音  </> 倍速"},
-		{"鼠标", "滚轮滚动列表 点击选中条目 点击顶部标签切页 点击进度条跳转"},
-		{"命令", "sort rating | goto RJ012345 | vol 60 | speed 1.5 | filter 关键词 | theme dark | cache 1GB | cache clear"},
+		{"鼠标", "滚轮滚动列表 点击选中条目 点击顶部标签切页 点击底栏播放信息回播放页 点击进度条跳转"},
+		{"命令", "np | sort rating | goto RJ012345 | vol 60 | speed 1.5 | filter 关键词 | theme dark | cache 1GB | cache clear"},
 		{"命令2", "tag 12 | circle 社团ID | va 声优ID | popular | neighbors RJ012345 | vote 标签ID up|down | sleep 30"},
 		{"分类", "5 打开分类页  1/2/3 或 ←/→ 切换标签/社团/声优  F 过滤  enter 查看作品  esc 先清筛选再退出"},
 		{"命令3", "mirror asmr-one | proxy http://127.0.0.1:7890 | proxy off | stats | login | logout | radio | radio off"},
@@ -1393,7 +1393,7 @@ func (m *Model) pageName() string {
 
 func (m *Model) viewPlayerLine(snap player.Snapshot) string {
 	var left string
-	if m.npWork(snap) == 0 && m.npTitle == "" {
+	if !m.hasPlayback(snap) {
 		left = m.styles.Muted.Render("♪ 未在播放")
 	} else {
 		state := "▶"
@@ -1422,6 +1422,10 @@ func (m *Model) viewPlayerLine(snap player.Snapshot) string {
 			m.styles.Accent.Render(truncate(title, m.width/2)),
 			m.styles.Muted.Render(truncate(label, m.width/3)),
 		)
+		// 播放页本身不需要这个提示，其余页面用它说明「点这里 / 按 v 能回到播放页」。
+		if !m.nowPlaying {
+			left += "  " + m.styles.Hint.Render("v 播放页")
+		}
 	}
 	right := fmt.Sprintf("%s / %s  %s  %s",
 		m.styles.Accent.Render(formatDuration(snap.Position)),
@@ -1485,7 +1489,7 @@ func (m *Model) viewNotices() []string {
 	return lines
 }
 
-func (m *Model) viewHintLine() string {
+func (m *Model) viewHintLine(snap player.Snapshot) string {
 	if m.filtering {
 		suffix := "  enter 保留 · esc 清除"
 		if m.filter != "" {
@@ -1508,7 +1512,12 @@ func (m *Model) viewHintLine() string {
 	if m.nowPlaying {
 		return " " + m.styles.Hint.Render(truncate("space 暂停 · n/p 切歌 · ←/→ 5s · ↑/↓ 音量 · esc 返回 · tab 切标签", m.width-2))
 	}
-	return " " + m.styles.Hint.Render(truncate(m.modeHints(), m.width-2))
+	hints := m.modeHints()
+	// 有在播放的内容时，把回播放页的入口放到提示最前面，窄终端截断后也不会被吃掉。
+	if m.hasPlayback(snap) && !strings.Contains(hints, "v 播放页") {
+		hints = "v 播放页 · " + hints
+	}
+	return " " + m.styles.Hint.Render(truncate(hints, m.width-2))
 }
 
 // modeHints 按当前页面返回对应的快捷键提示，避免跨页语义混淆。
