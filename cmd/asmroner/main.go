@@ -19,6 +19,7 @@ import (
 	"github.com/fireinrain/asmroner/internal/player"
 	"github.com/fireinrain/asmroner/internal/selfupdate"
 	"github.com/fireinrain/asmroner/internal/store"
+	"github.com/fireinrain/asmroner/internal/sysproxy"
 	"github.com/fireinrain/asmroner/internal/ui"
 )
 
@@ -91,6 +92,15 @@ func run() error {
 		logger.Warn("config", "proxy", warning)
 	}
 
+	// 未配置代理时自动探测系统代理：联通则写入配置并启用，否则保留直连并提示原因。
+	proxyReport := sysproxy.AutoDetect(ctx, &cfg)
+	switch {
+	case proxyReport.Adopted:
+		logger.Info("system proxy adopted", "proxy", proxyReport.Detected, "persisted", proxyReport.Persisted)
+	case proxyReport.Err != nil:
+		logger.Warn("system proxy unusable", "proxy", proxyReport.Detected, "err", proxyReport.Err)
+	}
+
 	client, err := api.NewClient(api.Options{
 		BaseURL:   cfg.BaseURL(),
 		UserAgent: cfg.UserAgent,
@@ -125,7 +135,7 @@ func run() error {
 	}
 
 	if flagNoTUI {
-		printStatus(cfg, client, p, cacheDir, logger, configProblems)
+		printStatus(cfg, client, p, cacheDir, logger, configProblems, proxyReport)
 		return nil
 	}
 
@@ -137,6 +147,14 @@ func run() error {
 	}
 	model.SetConfigProblems(configProblems)
 	model.SetSetupRequired(firstRun || len(configProblems) > 0)
+	model.SetSysProxy(proxyReport.Detected)
+	if notice := proxyReport.Notice(); notice != "" {
+		if proxyReport.Adopted {
+			model.SetStartupNotice(notice)
+		} else {
+			model.SetProxyNotice(notice)
+		}
+	}
 
 	program := tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithContext(ctx))
 	if _, err := program.Run(); err != nil {
@@ -167,9 +185,22 @@ func proxyLabel(proxy string) string {
 	return proxy
 }
 
+func sysProxyLabel(report sysproxy.Report) string {
+	switch {
+	case report.Detected == "":
+		return "未检测到"
+	case report.Adopted:
+		return report.Detected + "（已启用）"
+	case report.Err != nil:
+		return report.Detected + "（不可用：" + report.Err.Error() + "）"
+	default:
+		return report.Detected
+	}
+}
+
 func printStatus(cfg config.Config, client *api.Client, p *player.Player, cacheDir string, logger interface {
 	Warn(msg string, args ...any)
-}, configProblems []string) {
+}, configProblems []string, proxyReport sysproxy.Report) {
 	fmt.Println("asmroner", selfupdate.Version)
 	fmt.Println("镜像站点:", cfg.MirrorLabel())
 	fmt.Println("API 地址:", cfg.BaseURL())
@@ -179,6 +210,7 @@ func printStatus(cfg config.Config, client *api.Client, p *player.Player, cacheD
 	fmt.Println("缓存目录:", cacheDir)
 	fmt.Println("缓存上限:", cacheLimitLabel(cfg))
 	fmt.Println("代理:", proxyLabel(cfg.Proxy))
+	fmt.Println("系统代理:", sysProxyLabel(proxyReport))
 	fmt.Println("主题:", cfg.Theme)
 	if len(configProblems) > 0 {
 		fmt.Println("配置问题:", strings.Join(configProblems, "；"))

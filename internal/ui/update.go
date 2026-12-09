@@ -19,6 +19,7 @@ import (
 	"github.com/fireinrain/asmroner/internal/config"
 	"github.com/fireinrain/asmroner/internal/player"
 	"github.com/fireinrain/asmroner/internal/selfupdate"
+	"github.com/fireinrain/asmroner/internal/sysproxy"
 )
 
 const probeTimeout = 8 * time.Second
@@ -28,6 +29,12 @@ type apiProbeMsg struct {
 	first  bool
 	mirror string
 	err    error
+}
+
+// sysProxyMsg 携带一次系统代理探测结果。
+type sysProxyMsg struct {
+	seq    int
+	report sysproxy.Report
 }
 
 // probeAPICmd 在发起真实数据请求前探测 API 是否可用。
@@ -101,6 +108,73 @@ func (m *Model) handleAPIProbe(msg apiProbeMsg) tea.Cmd {
 		return m.loadWorksCmd(m.listSource, m.page)
 	}
 	return nil
+}
+
+// detectSysProxyCmd 在后台读取系统代理并做一次真实连通性验证，结果通过 sysProxyMsg 回传。
+func (m *Model) detectSysProxyCmd() tea.Cmd {
+	base := m.cfg.BaseURL()
+	m.probeSeq++
+	seq := m.probeSeq
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		detected := sysproxy.Detect(base)
+		if detected == "" {
+			return sysProxyMsg{seq: seq}
+		}
+		report := sysproxy.Report{Detected: detected}
+		if err := sysproxy.Check(ctx, detected, base); err != nil {
+			report.Err = err
+		} else {
+			report.Adopted = true
+		}
+		return sysProxyMsg{seq: seq, report: report}
+	}
+}
+
+// handleSysProxy 把探测结果落到配置里：可用就写入并启用，不可用只提示不改动原配置。
+func (m *Model) handleSysProxy(msg sysProxyMsg) tea.Cmd {
+	if msg.seq != m.probeSeq {
+		return nil
+	}
+	m.loading = false
+	m.sysProxy = msg.report.Detected
+	switch {
+	case msg.report.Detected == "":
+		m.proxyNotice = ""
+		m.setToast("未检测到系统代理：可手动填写代理地址后按 t 检测")
+		return nil
+	case msg.report.Err != nil:
+		m.proxyNotice = msg.report.Notice()
+		m.setToast("检测到系统代理 " + msg.report.Detected + "，但无法联通网络：" + describeErr(msg.report.Err))
+		return nil
+	}
+	m.cfg.Proxy = msg.report.Detected
+	m.proxyNotice = ""
+	m.saveConfig()
+	if err := m.rebuildClient(); err != nil {
+		m.setToast("启用系统代理失败：" + describeErr(err))
+		return nil
+	}
+	m.setStatus("已启用系统代理 " + m.cfg.Proxy)
+	m.apiReady = false
+	m.loading = true
+	m.probeAfter = func() tea.Cmd {
+		m.loading = true
+		return m.loadWorksCmd(m.listSource, m.page)
+	}
+	return m.probeAPICmd(false)
+}
+
+// sysProxyLabel 描述设置页里「系统代理」一行显示的内容。
+func (m *Model) sysProxyLabel() string {
+	if strings.TrimSpace(m.sysProxy) == "" {
+		return "未检测到（enter 自动探测）"
+	}
+	if strings.TrimSpace(m.cfg.Proxy) == m.sysProxy {
+		return m.sysProxy + "（已启用）"
+	}
+	return m.sysProxy + "（未启用）"
 }
 
 func (m *Model) apiHost() string {
@@ -216,6 +290,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tickCmd()
 	case apiProbeMsg:
 		return m, m.handleAPIProbe(msg)
+	case sysProxyMsg:
+		return m, m.handleSysProxy(msg)
 	case worksLoadedMsg:
 		return m.handleWorksLoaded(msg)
 	case detailLoadedMsg:
@@ -1776,6 +1852,7 @@ func (m *Model) settingsRows() []settingRow {
 		{"网络", "镜像站点", mirror, "prompt:mirror", "镜像名（如 asmr-200）或完整 API 地址"},
 		{"网络", "API 地址", m.cfg.BaseURL(), "", ""},
 		{"网络", "代理", proxyValue, "prompt:proxy", "http://127.0.0.1:7890 · socks5://… · 留空关闭"},
+		{"网络", "系统代理", m.sysProxyLabel(), "run:proxy detect", "自动读取系统设置并测试连通性"},
 		{"网络", "测试连通性", "enter 或 t 检测 API", "probe", ""},
 		{"外观", "主题", ThemeLabel(m.cfg.Theme) + " (" + m.cfg.Theme + ")", "run:theme " + m.nextThemeCommand(), ""},
 		{"外观", "封面显示", map[bool]string{true: "开启", false: "关闭"}[m.coverOn], "run:cover", ""},
@@ -3402,6 +3479,11 @@ func (m *Model) runCommand(line string) tea.Cmd {
 		return m.probeAPICmd(false)
 	case "proxy":
 		proxy := strings.TrimSpace(rest)
+		if proxy == "detect" {
+			m.loading = true
+			m.setToast("正在探测系统代理…")
+			return m.detectSysProxyCmd()
+		}
 		if proxy == "off" || proxy == "none" {
 			proxy = ""
 		}

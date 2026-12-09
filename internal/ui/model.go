@@ -223,6 +223,10 @@ type Model struct {
 	settingOffset  int
 	collapsed      map[string]bool
 
+	sysProxy      string
+	startupNotice string
+	proxyNotice   string
+
 	apiReady   bool
 	probeSeq   int
 	probeAfter func() tea.Cmd
@@ -312,9 +316,17 @@ const (
 
 func (m *Model) Init() tea.Cmd {
 	cmds := []tea.Cmd{tickCmd(), waitPlayerEvent(m.player.Events()), waitAuthEvent(m.authEvents)}
+	if m.startupNotice != "" {
+		m.setStatus(m.startupNotice)
+		m.startupNotice = ""
+	}
 	if m.setupRequired {
 		m.mode = modeSettings
-		m.setToast("请先确认镜像与代理，按 t 检测 API 连通性后再加载内容")
+		if m.proxyNotice != "" {
+			m.setToast(m.proxyNotice)
+		} else {
+			m.setToast("请先确认镜像与代理，按 t 检测 API 连通性后再加载内容")
+		}
 		return tea.Batch(cmds...)
 	}
 	m.loading = true
@@ -1317,6 +1329,21 @@ func (m *Model) SetConfigProblems(problems []string) {
 	if len(problems) > 0 && m.setupRequired {
 		m.setupReason = setupReasonInvalid
 	}
+}
+
+// SetSysProxy 记录启动时探测到的系统代理，用于设置页展示与重新探测。
+func (m *Model) SetSysProxy(proxy string) {
+	m.sysProxy = proxy
+}
+
+// SetStartupNotice 记录启动时的一条成功提示（例如已自动启用系统代理）。
+func (m *Model) SetStartupNotice(text string) {
+	m.startupNotice = text
+}
+
+// SetProxyNotice 记录系统代理不可用的原因，在设置页常驻展示。
+func (m *Model) SetProxyNotice(text string) {
+	m.proxyNotice = text
 }
 
 func (m *Model) ctx() context.Context {

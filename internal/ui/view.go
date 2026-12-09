@@ -1161,6 +1161,11 @@ func (m *Model) settingsView(height int) string {
 		lines = append(lines, m.styles.Warning.Render(" "+truncate(warning, m.width-2)))
 		lines = append(lines, "")
 	}
+	// 系统代理探测到却连不通时，常驻提示原因，并引导用户手动填写代理。
+	if m.proxyNotice != "" {
+		lines = append(lines, m.styles.Warning.Render(" "+truncate(m.proxyNotice, m.width-2)))
+		lines = append(lines, "")
+	}
 	end := m.settingOffset + visible
 	if end > len(entries) {
 		end = len(entries)
@@ -1343,7 +1348,7 @@ func (m *Model) helpPanel(width, height int) string {
 		{"命令", "np | sort rating | goto RJ012345 | vol 60 | speed 1.5 | filter 关键词 | theme dark | cache 1GB | cache clear"},
 		{"命令2", "tag 12 | circle 社团ID | va 声优ID | popular | recent | recent clear（清空最近播放，需 yes 确认） | neighbors RJ012345 | vote 标签ID up|down | sleep 30"},
 		{"分类", "5 打开分类页  1/2/3 或 ←/→ 切换标签/社团/声优  F 过滤  enter 查看作品  esc 先清筛选再退出"},
-		{"命令3", "mirror asmr-one | proxy http://127.0.0.1:7890 | proxy off | stats | login | logout | radio | radio off"},
+		{"命令3", "mirror asmr-one | proxy http://127.0.0.1:7890 | proxy detect（自动读取系统代理） | proxy off | stats | login | logout | radio | radio off"},
 		{"命令4", "version | update check | update | uninstall（需 yes 确认，yes --all 一并删除数据）"},
 		{"播放列表", "enter 打开  c 新建  e 重命名  d 删除  L 点赞  R 刷新  x 移出作品  a 把作品加入其他列表"},
 		{"配色", "设置页主题行 ←/→ 即时预览  也可 :theme " + strings.Join(ThemeNames(), " / ")},

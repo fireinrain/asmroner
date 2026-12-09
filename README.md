@@ -266,7 +266,7 @@ RJ 号、标题、评分、社团、销量、时长、发售日、声优与标�
 | `speed` | `:speed 1.5` | 倍速 0.5–2.0 |
 | `theme` | `:theme rosepine` | 切换主题，不带参数时提示当前主题与全部可选值 |
 | `mirror` | `:mirror asmr-one` | 切换镜像（也可传完整 API 地址），立即重建客户端 |
-| `proxy` | `:proxy http://127.0.0.1:7890` | 设置代理，`:proxy off` 关闭 |
+| `proxy` | `:proxy http://127.0.0.1:7890` | 设置代理，`:proxy off` 关闭，`:proxy detect` 自动读取系统代理 |
 | `cover` | `:cover off` | 开关封面 |
 | `cache` | `:cache clear` | 清理音频缓存 |
 | `repeat` | `:repeat all` | 循环：`off` / `one` / `all` |
@@ -337,6 +337,13 @@ proxy = "http://127.0.0.1:7890"
 ```
 
 省略协议前缀时按 `http://` 处理（例如 `127.0.0.1:7890`）。留空表示不显式设置，由 Go 默认行为读取 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`。运行中可用 `:proxy <地址>` 即时切换，`:proxy off` 关闭。
+
+`proxy` 为空时启动会自动探测系统代理（macOS 读取 `scutil --proxy`，Windows 读取 WinHTTP，其它平台读取 `*_PROXY` 环境变量）。探测到后会先用该代理真实请求一次 `/api/health`：
+
+- 能连通：自动写入 `config.toml` 并立即生效，状态栏提示“已自动启用系统代理 …”
+- 不能连通：不改动现有配置，设置页常驻提示“系统代理无法联通网络”，此时可手动填写代理地址（代理不必在本机，局域网远端地址同样可用）
+
+设置页的「系统代理」一行按 enter，或执行 `:proxy detect`，可随时重新探测。已经配置 `proxy` 时自动探测会完全跳过，始终以用户配置为准。
 
 ### 缓存上限与 LRU 清理
 

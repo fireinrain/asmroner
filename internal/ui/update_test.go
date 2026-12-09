@@ -15,6 +15,7 @@ import (
 	"github.com/fireinrain/asmroner/internal/api"
 	"github.com/fireinrain/asmroner/internal/player"
 	"github.com/fireinrain/asmroner/internal/store"
+	"github.com/fireinrain/asmroner/internal/sysproxy"
 )
 
 func keyMsg(s string) tea.KeyMsg {
@@ -654,6 +655,53 @@ func TestUpdateNoticesStackAndExpire(t *testing.T) {
 	m.expireNotices()
 	if len(m.notices) != 0 {
 		t.Fatalf("过期后 notices = %d，期望 0", len(m.notices))
+	}
+}
+
+func TestHandleSysProxyUnreachableKeepsConfig(t *testing.T) {
+	m := newTestModel(t)
+	m.cfg.Proxy = ""
+	m.probeSeq = 7
+	cmd := m.handleSysProxy(sysProxyMsg{
+		seq: 7,
+		report: sysproxy.Report{
+			Detected: "http://127.0.0.1:7890",
+			Err:      errors.New("连接被拒绝"),
+		},
+	})
+	if cmd != nil {
+		t.Fatal("系统代理不可用时不应触发后续探测")
+	}
+	if m.cfg.Proxy != "" {
+		t.Fatalf("cfg.Proxy = %q，不可用时不应改写配置", m.cfg.Proxy)
+	}
+	if m.sysProxy != "http://127.0.0.1:7890" {
+		t.Fatalf("sysProxy = %q，应记录探测到的地址", m.sysProxy)
+	}
+	if !strings.Contains(m.proxyNotice, "无法联通网络") {
+		t.Fatalf("proxyNotice = %q，应提示无法联通网络", m.proxyNotice)
+	}
+}
+
+func TestHandleSysProxyMissing(t *testing.T) {
+	m := newTestModel(t)
+	m.probeSeq = 2
+	if cmd := m.handleSysProxy(sysProxyMsg{seq: 2}); cmd != nil {
+		t.Fatal("未探测到代理时不应触发后续动作")
+	}
+	if m.sysProxy != "" || m.proxyNotice != "" {
+		t.Fatalf("sysProxy = %q，proxyNotice = %q，均应为空", m.sysProxy, m.proxyNotice)
+	}
+}
+
+func TestHandleSysProxyStaleSeqIgnored(t *testing.T) {
+	m := newTestModel(t)
+	m.probeSeq = 9
+	if cmd := m.handleSysProxy(sysProxyMsg{seq: 8, report: sysproxy.Report{Detected: "http://127.0.0.1:7890"}}); cmd != nil {
+		t.Fatal("过期结果应被忽略")
+	}
+	if m.sysProxy != "" {
+		t.Fatalf("sysProxy = %q，过期结果不应写入", m.sysProxy)
 	}
 }
 
